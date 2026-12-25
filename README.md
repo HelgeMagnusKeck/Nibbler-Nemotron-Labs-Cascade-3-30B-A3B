@@ -1,4 +1,6 @@
-<h1><img src="docs/readme/title.svg" width="903" height="56" alt="Nibbler-Cascade, NVFP4 MoE inference engine for an 8 GB laptop GPU · RTX 4070 Laptop + i7-13800H · nvidia/Nemotron-Labs-Cascade-3-30B-A3B"></h1>
+<h1><img src="docs/readme/title.svg" width="903" height="56" alt="Nibbler-Cascade (Preview), NVFP4 MoE inference engine for an 8 GB laptop GPU · RTX 4070 Laptop + i7-13800H · nvidia/Nemotron-Labs-Cascade-3-30B-A3B"></h1>
+
+**Preview:** an early version. Expect rough edges, and changes from one version to the next.
 
 **A 30B mixture-of-experts model on an 8 GB laptop GPU, at 100 to 180 tokens a second.**
 
