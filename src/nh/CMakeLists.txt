@@ -3,7 +3,9 @@
 find_package(CUDAToolkit REQUIRED)
 # the cores' expert products are AVX-VNNI; the N1X holds every expert on the GPU (machine.h)
 if(NIBBLER_MACHINE STREQUAL "n1x")
-    set(FP4_NH_CORES cpu_moe_none.cpp)
+    set(FP4_NH_CORES cpu_moe_none.cpp step.h step.cuh step.cu rows.h rows.cu)   # and the steps of 1 to 8 rows as PDL chains
+    # machine.h kRowSteps; their blocks take 64 KB of shared memory, the laptop's GPU has 48
+    set(FP4_NH_VERIFY verify.cu slots.h slots.cu batch.h batch.cpp dflash/many_k.h dflash/many.cu)
 else()
     set(FP4_NH_CORES cpu_moe.cpp)
 endif()
@@ -16,13 +18,23 @@ add_library(fp4_nh STATIC
     ${FP4_NH_CORES}
     kernels.h
     kernels.cu
+    pdl.cuh
     prefill.h
     prefill.cu
     prefill_run.h
     prefill_run.cpp
+    verify.h
+    ${FP4_NH_VERIFY}
     warm.h
     warm.cu
     draft.h
+    dflash/dflash.h
+    dflash/dflash.cpp
+    dflash/dflash_k.h
+    dflash/dflash.cuh
+    dflash/dflash.cu
+    dflash/share.h
+    share_rows.h
     routing_counts.h
     model.h
     model.cpp

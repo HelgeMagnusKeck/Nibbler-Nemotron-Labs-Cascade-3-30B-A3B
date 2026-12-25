@@ -205,7 +205,7 @@ private:
 
     // The smallest of the three forms; ids ascending (sorts ids).
     void form(std::vector<int32_t>& ids, NodeMask::Kind& kind, uint32_t& count, std::vector<uint32_t>& data) {
-        const uint32_t base = static_cast<uint32_t>(t_.base_tokens);
+        const uint32_t lo = static_cast<uint32_t>(t_.first_byte), hi = static_cast<uint32_t>(t_.vocab);
         count = static_cast<uint32_t>(ids.size());
         data.clear();
         if (ids.size() <= static_cast<size_t>(kMaskWords)) {
@@ -215,9 +215,9 @@ private:
         } else {
             bits_.assign(static_cast<size_t>(kMaskWords), 0u);
             for (const int32_t id : ids) bits_[static_cast<size_t>(id) >> 5] |= 1u << (id & 31);
-            if (base - count <= static_cast<uint32_t>(kMaskWords)) {
+            if (hi - lo - count <= static_cast<uint32_t>(kMaskWords)) {
                 kind = NodeMask::kReject;
-                for (uint32_t id = 0; id < base; ++id)
+                for (uint32_t id = lo; id < hi; ++id)
                     if (!(bits_[id >> 5] >> (id & 31) & 1u)) data.push_back(id);
             } else {
                 kind = NodeMask::kBits;
@@ -441,7 +441,7 @@ std::vector<int32_t> walk_groups(const Machine& m, int depth, Budget& budget) {
 
 // Masks stored large (bits, long complement lists) that differ from another in few ids become kDelta: the masks taken
 // in order of their counts, each held against the last few kept whole before it.
-void near_copies(Masks& out, int32_t base_tokens) {
+void near_copies(Masks& out, int32_t lo, int32_t hi) {   // [lo, hi): the byte tokens
     constexpr size_t kLarge = 1024;   // ids (or words) stored: smaller masks stay as they are
     constexpr int kTry = 4;           // masks kept whole to compare with
     std::vector<int32_t> cand;
@@ -463,7 +463,7 @@ void near_copies(Masks& out, int32_t base_tokens) {
         if (x.kind == NodeMask::kBits) {
             std::memcpy(b, d, W * sizeof(uint32_t));
         } else {
-            for (int32_t id = 0; id < base_tokens; ++id) b[static_cast<size_t>(id) >> 5] |= 1u << (id & 31);
+            for (int32_t id = lo; id < hi; ++id) b[static_cast<size_t>(id) >> 5] |= 1u << (id & 31);
             for (uint32_t i = 0; i < x.len; ++i) b[d[i] >> 5] &= ~(1u << (d[i] & 31));
         }
     }
@@ -677,7 +677,7 @@ bool build_masks(const Machine& m, const VocabTrie& trie, int threads, uint64_t 
     }
     for (size_t k = 0; k < nodes.size(); ++k)
         out.of[static_cast<size_t>(nodes[k])] = out.of[static_cast<size_t>(nodes[walk_of[k]])];
-    near_copies(out, trie.base_tokens);
+    near_copies(out, trie.first_byte, trie.vocab);
     out.pool.shrink_to_fit();
     out.unc.shrink_to_fit();
     out.up.shrink_to_fit();

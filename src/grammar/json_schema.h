@@ -26,7 +26,7 @@ bool schema_rules(const json::Value& schema, std::string_view name, const Schema
 void any_json_rules(std::string_view name, bool object_only, std::string& gbnf);
 
 // A whole grammar for an answer: optional leading white space, one JSON value (`schema` null: any JSON object), then
-// the end token `end_id` (<|im_end|>, 248046). For response_format. Appends to `gbnf` (the rules "root", "json" and
+// the end token `end_id` (<|im_end|>, 11). For response_format. Appends to `gbnf` (the rules "root", "json" and
 // "json-*"), as the functions above do; on failure `gbnf` is left as it was.
 bool response_format_gbnf(const json::Value* schema, const SchemaOptions& options, int32_t end_id, std::string& gbnf,
                           std::string& err);

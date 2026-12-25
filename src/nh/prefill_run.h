@@ -16,11 +16,13 @@
 
 #include "src/gpu/result.h"
 #include "src/nh/kernels.h"
+#include "src/nh/machine.h"
 #include "src/nh/nh.h"
 
 namespace fp4::nh {
 
 class CpuMoe;
+class DFlash;
 
 // One layer's weights on the GPU (the fields of its kind are set).
 struct LayerW {
@@ -67,13 +69,14 @@ struct PrefillCtx {
     CpuMoe* cpu = nullptr;
     const int16_t* cold_rank = nullptr;
     const double* calib = nullptr;            // [23 * 128] calibration choice counts (the share's prior; null: even)
+    DFlash* drafter = nullptr;                // reads the hidden states after some layers (dflash/dflash.h); null: none
 };
 
 class PrefillRunner {
 public:
     struct Sizes {
         int max_rows = 8192;     // rows per chunk: the MoE layers run over all of them (one pass over the cold experts)
-        int sub_rows = 1024;     // rows per sub-chunk of Mamba, attention, the norms, the router and the shared expert
+        int sub_rows = kPromptSubRows;   // rows per sub-chunk of Mamba, attention, the norms, the router and the shared expert
         int max_batch_rows = 0;  // compact expert rows per batch (an expert's rows are split across batches); 0: max_rows
         int slots = 32;          // staging slots for streamed experts
         // The FP8 form: the fp16 outputs of batches with up to combine_batches * max_batch_rows rows (more where the
@@ -81,7 +84,7 @@ public:
         // and written once per group instead of once per batch. nh-run warm, A B B A A B (2026-12-22): 2 against 1
         // 16K / 32K +1.3 / +1.3 %, 4 against 2 +1.7 / +1.8 %, 8 against 4 +0.5 / +0.7 %; but each batch's 44 MB
         // is ~8 GPU experts fewer and decode loses ~0.03 % per expert (cb 2 against 8: 94.7 against 93.3 tok/s).
-        int combine_batches = 4;
+        int combine_batches = kPromptCombine;
         // the matrix products' sums per stage of 64 inputs in f16 (src/nh/gemm/gemm.h GemmAcc): A B on 2026-12-22,
         // warm runs, 8K / 16K prompts 3,976 / 3,797 tok/s with f32 sums against 4,408 / 4,192
         bool f16_sums = true;
@@ -89,6 +92,12 @@ public:
         // error per product) on every chunk but verify steps, the experts' outputs in fp16. Its buffers replace xh
         // and the f32 outputs: ~60 MB less at 16K rows (23 more GPU experts). The model's default (Options::prompt_f8).
         bool f8 = false;
+        // The N1X's form of f8 takes X as two 4-bit terms (gemm_n4.h). true: the MoE layers' products (experts and
+        // shared expert, up and down) take only the first one, half the tensor work: a plain NVFP4 X for them.
+        bool moe4 = false;
+        // The N1X, with kv8 and f8: attention in 8 bits (fattn.h attn_prefill_e4), 1.4-1.6 times as fast; verify
+        // steps keep the exact form.
+        bool attn4 = false;
         // Attention sums P V in FP16 per 64 keys (fattn.h attn_prefill_pv16: 1.22-1.29x faster attention).
         bool pv16 = false;
         // The KV cache in kv8 (PrefillCtx::k8): an attention layer's positions are decoded to FP16 for the flash
@@ -106,6 +115,8 @@ public:
     };
     // GPU bytes for these sizes (allocated by the caller).
     static uint64_t bytes_needed(const Sizes& sz, int max_ctx);
+    // Pinned system RAM create() takes for these sizes; `cores`: with the core pool (PrefillCtx::cpu).
+    static uint64_t pinned_bytes(const Sizes& sz, bool cores);
     // The parts of that memory nothing reads or writes between run() calls, as (offset, bytes): verify steps and
     // rollback() use only the state copy, zx_keep and a verify step's rows of xbc. The model lends them to routed
     // experts between prompts (model.cpp, the lent tier); they must be free again before run().
@@ -113,6 +124,9 @@ public:
     static Result<std::unique_ptr<PrefillRunner>> create(const PrefillCtx& ctx, const Sizes& sz, uint8_t* gpu, uint64_t bytes);
     ~PrefillRunner();
 
+    // The next runs read and write another sequence: its ids, states, K and V as in PrefillCtx (the rest of `at` is not
+    // looked at).
+    void point(const PrefillCtx& at);
     // Rows at positions [p0, p0 + n) (ids already in ctx.ids) through all layers; leaves the final hidden state of
     // the last row, before the final norm, in last_x (device fp32 [2688]). Synchronises the stream at the end.
     Result<void> run(int p0, int n, float* last_x);

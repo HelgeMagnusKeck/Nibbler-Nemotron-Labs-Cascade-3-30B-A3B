@@ -4,8 +4,10 @@
 // tile lists, and that nothing outside the output is written; all of it with f32 sums and with f16 sums per stage
 // (GemmAcc). Then the FP8 form: gemm_quant_x8 against a CPU copy of its rounding, the products against a double sum
 // over the same e4m3 operands (bound: f16 sums, four roundings per 128 inputs) and their RMS error against the
-// unquantised sum, and gemm_r8_f8_q / gemm_r8_grouped_f8_q byte for byte against relu2_f16 + gemm_quant_x8. Prints
-// the worst error per case; exits 0 or 1.
+// unquantised sum, and gemm_r8_f8_q / gemm_r8_grouped_f8_q byte for byte against relu2_f16 + gemm_quant_x8. On the
+// N1X then the 4-bit form (gemm_n4.h): its X decoded on the CPU, the products against a double sum over that X, the
+// rows they write as the next product's X, and their RMS error against the unquantised sum. Prints the worst error per
+// case; exits 0 or 1.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -20,6 +22,10 @@
 #include <vector>
 
 #include "src/nh/gemm/gemm.h"
+#ifdef NIBBLER_N1X
+#include "src/nh/gemm/gemm_n4.h"
+#include "src/nh/prefill.h"
+#endif
 #include "src/nh/quant.h"
 
 #define CK(x)                                                                                              \
@@ -621,6 +627,326 @@ void f8_grouped_case(Rng& rng, int n, int k, const std::vector<int>& counts, int
     for (Mat& m : mats) free_mat(m);
 }
 
+#ifdef NIBBLER_N1X
+// ---- the N1X's 4-bit form ----
+
+// X as the products read it: the first `terms` terms of the codes, decoded (gemm_n4.h). e5: the scales as
+// gemm_r8_grouped_n4_out leaves them (n4.cuh e5_val), no row factor.
+Act n4_act(int rows, int k, const std::vector<uint8_t>& q, const std::vector<uint8_t>& s, int terms, bool e5 = false) {
+    static const float kVal[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    Act a;
+    a.rows = rows;
+    a.ldx = k;
+    a.f.assign(static_cast<size_t>(rows) * k, 0.0f);
+    parallel_for(rows, [&](int r) {
+        const uint8_t* const sr = s.data() + static_cast<size_t>(r) * n4_scales(k);
+        float factor = 1.0f;
+        if (!e5) std::memcpy(&factor, sr + n4_scales(k) - 4, 4);
+        auto scale = [&](uint8_t b) {
+            return !e5 ? e4m3_to_f32(b) : b == 0 ? 0.0f : std::ldexp(1.0f + static_cast<float>(b & 7) / 8.0f, (b >> 3) - 17);
+        };
+        for (int c = 0; c < k; ++c)
+            for (int t = 0; t < terms; ++t) {
+                const int g = c / 64, b = c % 64 / 16, i = c % 16;
+                const uint8_t two = q[static_cast<size_t>(r) * k + g * 64 + t * 32 + b * 8 + i / 8 * 4 + i % 4];
+                const int code = i % 8 >= 4 ? two >> 4 : two & 15;
+                a.f[static_cast<size_t>(r) * k + c] += (code & 8 ? -1.0f : 1.0f) * kVal[code & 7] *
+                                                          scale(sr[g * 8 + t * 4 + b]) * factor;
+            }
+    });
+    return a;
+}
+
+// Rows in the N4 form against the values they stand for (ref [rows][k]): the first term leaves at most a sixth of a
+// block's largest value (half the step between the two largest codes, 4 and 6), the second a sixth of that, both a
+// little more with their scales rounded to 3 bits; blocks far below the row's largest may be lost.
+void n4_rows_check(const char* what, int rows, int k, const std::vector<uint8_t>& q, const std::vector<uint8_t>& s,
+                   const std::vector<double>& ref, int terms, bool e5 = false) {
+    const Act a = n4_act(rows, k, q, s, terms, e5);
+    double worst = 0, e2 = 0, r2 = 0;
+    for (int r = 0; r < rows; ++r) {
+        double rm = 0;
+        for (int c = 0; c < k; ++c) rm = std::max(rm, std::fabs(ref[static_cast<size_t>(r) * k + c]));
+        for (int b = 0; b < k; b += 16) {
+            double m = 0;
+            for (int c = b; c < b + 16; ++c) m = std::max(m, std::fabs(ref[static_cast<size_t>(r) * k + c]));
+            for (int c = b; c < b + 16; ++c) {
+                const double v = ref[static_cast<size_t>(r) * k + c], e = std::fabs(a.f[static_cast<size_t>(r) * k + c] - v);
+                worst = std::max(worst, e / (m / (terms == 2 ? 18 : 4) + rm * 1e-3 + 1e-30));
+                e2 += e * e, r2 += v * v;
+            }
+        }
+    }
+    const double rms = std::sqrt(e2 / std::max(r2, 1e-300));
+    const bool ok = worst <= 1.0 && rms < (terms == 2 ? 0.012 : 0.12);
+    if (!ok) ++failures;
+    std::printf("%-58s worst/bound %.3f, RMS error %.4f  %s\n", what, worst, rms, ok ? "PASS" : "FAIL");
+}
+
+// Dense (counts empty) or grouped with gather; terms 1 and 2; nsplit > 0: the split form too; fused: the _q form.
+void n4_case(Rng& rng, int n, int k, int dense_rows, const std::vector<int>& counts, int pad, std::initializer_list<GemmEpi> epis,
+             bool fused, int nsplit = 0) {
+    const bool group = !counts.empty();
+    const int ng = group ? static_cast<int>(counts.size()) : 1;
+    std::vector<Mat> mats;
+    mats.reserve(ng);
+    for (int i = 0; i < ng; ++i) mats.push_back(make_mat(rng, n, k));
+    std::vector<GemmGroup> groups(ng);
+    int total = group ? 0 : dense_rows;
+    if (group)
+        for (int i = 0; i < ng; ++i) groups[i] = GemmGroup{mats[i].dnib, mats[i].dscl, mats[i].gscale, total, counts[i]}, total += counts[i];
+    const int xrows = group ? std::max(1, total / 3 + 5) : dense_rows;
+    Act x = make_act(rng, xrows, k, k);
+    const size_t qn = static_cast<size_t>(xrows) * k, sn = static_cast<size_t>(xrows) * n4_scales(k);
+    uint8_t *dq, *ds;
+    CK(cudaMalloc(&dq, qn));
+    CK(cudaMalloc(&ds, sn));
+    n4_quant_rows(x.d, x.ldx, xrows, k, dq, ds, nullptr);
+    CK(cudaGetLastError());
+    std::vector<uint8_t> q(qn), s(sn);
+    CK(cudaMemcpy(q.data(), dq, qn, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(s.data(), ds, sn, cudaMemcpyDeviceToHost));
+    char name[160];
+    std::snprintf(name, sizeof name, "n4 %s %5dx%-5d %4d rows: n4_quant_rows", group ? "grouped" : "dense", n, k, total);
+    n4_rows_check(name, xrows, k, q, s, std::vector<double>(x.f.begin(), x.f.end()), 2);
+
+    std::vector<int> gather(std::max(total, 1)), tiles;
+    int ntiles = group ? gemm_grouped_tiles(groups.data(), ng, tiles, kGemmTileRowsF8) : 0;
+    for (int i = 0; i < 3 * pad; ++i) tiles.push_back(0);
+    ntiles += pad;
+    GemmGroup* dgroups = nullptr;
+    int *dtiles = nullptr, *dgather = nullptr;
+    const int yrows = total + 2;
+    std::vector<int> xrow(yrows, -1);
+    std::vector<const Mat*> mat(yrows, &mats[0]);
+    if (group) {
+        for (int i = 0; i < total; ++i) gather[i] = rng.below(xrows);
+        CK(cudaMalloc(&dgroups, groups.size() * sizeof(GemmGroup)));
+        CK(cudaMalloc(&dtiles, tiles.size() * sizeof(int)));
+        CK(cudaMalloc(&dgather, gather.size() * sizeof(int)));
+        CK(cudaMemcpy(dgroups, groups.data(), groups.size() * sizeof(GemmGroup), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dtiles, tiles.data(), tiles.size() * sizeof(int), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dgather, gather.data(), gather.size() * sizeof(int), cudaMemcpyHostToDevice));
+        for (int gi = 0; gi < ng; ++gi)
+            for (int r = groups[gi].row0; r < groups[gi].row0 + counts[gi]; ++r) xrow[r] = gather[r], mat[r] = &mats[gi];
+    } else {
+        for (int r = 0; r < total; ++r) xrow[r] = r;
+    }
+    g_acc = GemmAcc::f32;
+    for (int terms = 2; terms >= 1; --terms) {
+        const Act xe = n4_act(xrows, k, q, s, terms);
+        auto check = [&](GemmEpi e, const char* what, int cols, const std::function<void(void*)>& launch) {
+            std::snprintf(name, sizeof name, "n4 %s %5dx%-5d %4d rows, %d term%s %s", group ? "grouped" : "dense", n, k, total,
+                          terms, terms > 1 ? "s" : "", what);
+            report(name, run_check(e, yrows, cols, cols, k, xe, xrow, mat, rng, launch));
+        };
+        for (GemmEpi e : epis) {
+            check(e, epi_name(e), n, [&](void* y) {
+                if (group) gemm_r8_grouped_n4(dgroups, n, k, dtiles, ntiles, dq, ds, dgather, static_cast<__half*>(y), n, nullptr, terms);
+                else gemm_r8_n4(mats[0].r8(), dq, ds, total, y, n, e, nullptr, terms);
+            });
+        }
+        if (epis.size() > 0) {   // against the unquantised sum
+            const GemmEpi e = *epis.begin();
+            const Check cx = run_check(e, yrows, n, n, k, x, xrow, mat, rng, [&](void* y) {
+                if (group) gemm_r8_grouped_n4(dgroups, n, k, dtiles, ntiles, dq, ds, dgather, static_cast<__half*>(y), n, nullptr, terms);
+                else gemm_r8_n4(mats[0].r8(), dq, ds, total, y, n, e, nullptr, terms);
+            });
+            const double rms = std::sqrt(cx.e2 / std::max(cx.r2, 1e-300));
+            const bool ok = rms < (terms == 2 ? 0.015 : 0.12);
+            if (!ok) ++failures;
+            std::printf("%-58s RMS error against the unquantised sum %.4f  %s\n", "", rms, ok ? "PASS" : "FAIL");
+        }
+        if (nsplit) {   // both halves in one buffer each: the other one is thrown away
+            __half* y16;
+            float* y32;
+            CK(cudaMalloc(&y16, static_cast<size_t>(total) * nsplit * 2));
+            CK(cudaMalloc(&y32, static_cast<size_t>(total) * (n - nsplit) * 4));
+            check(GemmEpi::store_f16, "split, fp16 part", nsplit, [&](void* y) {
+                gemm_r8_n4_split(mats[0].r8(), dq, ds, total, static_cast<__half*>(y), nsplit, nsplit, y32, n - nsplit, nullptr, terms);
+            });
+            Mat tail = mats[0];   // the outputs past nsplit
+            tail.w.erase(tail.w.begin(), tail.w.begin() + static_cast<size_t>(nsplit) * k);
+            const std::vector<const Mat*> tm(yrows, &tail);
+            std::snprintf(name, sizeof name, "n4 dense %5dx%-5d %4d rows, %d terms split, fp32 part", n, k, total, terms);
+            report(name, run_check(GemmEpi::store_f32, yrows, n - nsplit, n - nsplit, k, xe, xrow, tm, rng, [&](void* y) {
+                gemm_r8_n4_split(mats[0].r8(), dq, ds, total, y16, nsplit, nsplit, static_cast<float*>(y), n - nsplit, nullptr, terms);
+            }));
+            CK(cudaFree(y16));
+            CK(cudaFree(y32));
+        }
+        if (fused) {   // relu2 rows as the next product's X
+            const size_t on = static_cast<size_t>(yrows) * n, osn = static_cast<size_t>(yrows) * n4_scales(n);
+            uint8_t *oq, *os;
+            CK(cudaMalloc(&oq, on));
+            CK(cudaMalloc(&os, osn));
+            CK(cudaMemset(oq, 0xa5, on));
+            CK(cudaMemset(os, 0xa5, osn));
+            if (group) gemm_r8_grouped_n4_q(dgroups, n, k, dtiles, ntiles, dq, ds, dgather, total, oq, os, nullptr, terms);
+            else gemm_r8_n4_q(mats[0].r8(), dq, ds, total, oq, os, nullptr, terms);
+            CK(cudaGetLastError());
+            std::vector<uint8_t> hq(on), hs(osn);
+            CK(cudaMemcpy(hq.data(), oq, on, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(hs.data(), os, osn, cudaMemcpyDeviceToHost));
+            std::vector<double> ref(static_cast<size_t>(total) * n);
+            parallel_for(total, [&](int i) {
+                const float* xr = xe.f.data() + static_cast<size_t>(xrow[i]) * k;
+                for (int c = 0; c < n; ++c) {
+                    const float* wr = mat[i]->w.data() + static_cast<size_t>(c) * k;
+                    double v = 0;
+                    for (int j = 0; j < k; ++j) v += static_cast<double>(wr[j]) * xr[j];
+                    v = std::max(v, 0.0);
+                    ref[static_cast<size_t>(i) * n + c] = std::min(v * v, 65504.0);
+                }
+            });
+            std::snprintf(name, sizeof name, "n4 %s %5dx%-5d %4d rows, %d terms: relu2 rows", group ? "grouped" : "dense", n, k, total, terms);
+            n4_rows_check(name, total, n, hq, hs, ref, terms);
+            size_t outside = 0;
+            for (size_t i = static_cast<size_t>(total) * n; i < on; ++i) outside += hq[i] != 0xa5;
+            for (size_t i = static_cast<size_t>(total) * n4_scales(n); i < osn; ++i) outside += hs[i] != 0xa5;
+            if (outside) ++failures, std::printf("%-58s %zu bytes written outside  FAIL\n", "", outside);
+            {   // the plain outputs in the same form
+                if (group) gemm_r8_grouped_n4_out(dgroups, n, k, dtiles, ntiles, dq, ds, dgather, oq, os, nullptr, terms);
+                else gemm_r8_n4_out(mats[0].r8(), dq, ds, total, oq, os, nullptr, terms);
+                CK(cudaGetLastError());
+                CK(cudaMemcpy(hq.data(), oq, on, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(hs.data(), os, osn, cudaMemcpyDeviceToHost));
+                parallel_for(total, [&](int i) {
+                    const float* xr = xe.f.data() + static_cast<size_t>(xrow[i]) * k;
+                    for (int c = 0; c < n; ++c) {
+                        const float* wr = mat[i]->w.data() + static_cast<size_t>(c) * k;
+                        double v = 0;
+                        for (int j = 0; j < k; ++j) v += static_cast<double>(wr[j]) * xr[j];
+                        ref[static_cast<size_t>(i) * n + c] = v;
+                    }
+                });
+                std::snprintf(name, sizeof name, "n4 %s %5dx%-5d %4d rows, %d terms: 4-bit outputs", group ? "grouped" : "dense", n, k, total, terms);
+                n4_rows_check(name, total, n, hq, hs, ref, 2, true);
+            }
+            CK(cudaFree(oq));
+            CK(cudaFree(os));
+        }
+    }
+    if (group) {
+        CK(cudaFree(dgroups));
+        CK(cudaFree(dtiles));
+        CK(cudaFree(dgather));
+    }
+    CK(cudaFree(dq));
+    CK(cudaFree(ds));
+    CK(cudaFree(x.d));
+    for (Mat& m : mats) free_mat(m);
+}
+
+// combine_norm_rows_n4: x against a double sum of the decoded rows, and the next layer's X against rmsnorm_rows_n4 of
+// that x (the same but for the last bit of a row's 1 / rms, whose sum runs in another order). Then the norm with the
+// router on its rows against the two apart, byte for byte, with 1 and 2 terms.
+void combine_norm_case(Rng& rng, int n) {
+    const int crows = 6 * n, c0 = n, c1 = crows - n / 2;   // some experts' rows belong to another batch
+    const size_t xn = static_cast<size_t>(n) * kHidden, sc = n4_scales(kHidden);
+    auto uf = [&](float a, float b) { return a + (b - a) * static_cast<float>(rng.uni()); };
+    auto up = [&](const auto& v) {
+        void* d;
+        CK(cudaMalloc(&d, v.size() * sizeof(v[0])));
+        CK(cudaMemcpy(d, v.data(), v.size() * sizeof(v[0]), cudaMemcpyHostToDevice));
+        return d;
+    };
+    std::vector<float> x(xn), w(kHidden), wts(6 * n);
+    for (float& v : x) v = uf(-2.0f, 2.0f) * uf(0.0f, 1.0f);
+    for (float& v : w) v = uf(0.2f, 1.5f);
+    for (float& v : wts) v = uf(0.0f, 0.6f);
+    std::vector<int> inv(6 * n);
+    for (int i = 0; i < 6 * n; ++i) inv[i] = i;
+    for (int i = 6 * n - 1; i > 0; --i) std::swap(inv[i], inv[rng.below(i + 1)]);
+    auto rows = [&](int r) {   // N4 rows with e5 scales, about 0.1 .. 1
+        std::vector<uint8_t> q(static_cast<size_t>(r) * kHidden), s(static_cast<size_t>(r) * sc);
+        for (uint8_t& b : q) b = static_cast<uint8_t>(rng.below(256));
+        for (uint8_t& b : s) b = static_cast<uint8_t>((13 + rng.below(3)) * 8 + rng.below(8));
+        return std::pair(q, s);
+    };
+    const auto [oq, os] = rows(c1 - c0);
+    const auto [yq, ys] = rows(n);
+    const Act oa = n4_act(c1 - c0, kHidden, oq, os, 2, true), ya = n4_act(n, kHidden, yq, ys, 2, true);
+    std::vector<double> want(xn);
+    for (int t = 0; t < n; ++t)
+        for (int i = 0; i < kHidden; ++i) {
+            double v = static_cast<double>(x[static_cast<size_t>(t) * kHidden + i]) + ya.f[static_cast<size_t>(t) * kHidden + i];
+            for (int k = 0; k < 6; ++k) {
+                const int c = inv[t * 6 + k];
+                if (c >= c0 && c < c1) v += static_cast<double>(wts[t * 6 + k]) * oa.f[static_cast<size_t>(c - c0) * kHidden + i];
+            }
+            want[static_cast<size_t>(t) * kHidden + i] = v;
+        }
+    float* const dx = static_cast<float*>(up(x));
+    void *dw = up(w), *dwt = up(wts), *di = up(inv), *doq = up(oq), *dos = up(os), *dyq = up(yq), *dys = up(ys);
+    std::vector<uint8_t> q1(xn, 0xa5), s1(static_cast<size_t>(n) * sc, 0xa5), q2 = q1, s2 = s1;
+    std::vector<float> gx(xn);
+    uint8_t *dq1 = static_cast<uint8_t*>(up(q1)), *ds1 = static_cast<uint8_t*>(up(s1)), *dq2 = static_cast<uint8_t*>(up(q2)),
+            *ds2 = static_cast<uint8_t*>(up(s2));
+    combine_norm_rows_n4(CombineNorm{dx, static_cast<int*>(di), static_cast<float*>(dwt), static_cast<uint8_t*>(doq), static_cast<uint8_t*>(dos),
+                                     c0, c1, static_cast<uint8_t*>(dyq), static_cast<uint8_t*>(dys), static_cast<float*>(dw), dq1, ds1},
+                         n, nullptr);
+    rmsnorm_rows_n4(dx, static_cast<float*>(dw), n, dq2, ds2, nullptr);
+    CK(cudaGetLastError());
+    CK(cudaMemcpy(gx.data(), dx, xn * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(q1.data(), dq1, q1.size(), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(q2.data(), dq2, q2.size(), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(s1.data(), ds1, s1.size(), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(s2.data(), ds2, s2.size(), cudaMemcpyDeviceToHost));
+    double worst = 0;
+    for (size_t i = 0; i < xn; ++i) worst = std::max(worst, std::fabs(gx[i] - want[i]));
+    size_t dq = 0, ds = 0;
+    for (size_t i = 0; i < q1.size(); ++i) dq += q1[i] != q2[i];
+    for (size_t i = 0; i < s1.size(); ++i) ds += s1[i] != s2[i];
+    // a last bit of 1 / rms moves a value over a rounding border now and then
+    const bool ok = worst < 1e-5 && dq <= q1.size() / 2000 && ds <= s1.size() / 2000;
+    if (!ok) ++failures;
+    std::printf("combine and the next norm, %5d rows: x worst error %.1e; of the norm's codes %zu, scales %zu differ from the norm alone  %s\n",
+                n, worst, dq, ds, ok ? "PASS" : "FAIL");
+    // the router
+    std::vector<uint16_t> rw(static_cast<size_t>(kExperts) * kHidden);
+    for (uint16_t& v : rw) {
+        const float f = uf(-0.2f, 0.2f);
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        v = static_cast<uint16_t>(u >> 16);
+    }
+    std::vector<float> l1(static_cast<size_t>(n) * kExperts), l2 = l1, ri(n);
+    void* const drw = up(rw);
+    float *dl1 = static_cast<float*>(up(l1)), *dl2 = static_cast<float*>(up(l2)), *dri = static_cast<float*>(up(ri));
+    std::vector<uint8_t> e8(xn);
+    std::vector<float> es(static_cast<size_t>(n) * kHidden / 128);
+    uint8_t* const de8 = static_cast<uint8_t*>(up(e8));
+    float* const des = static_cast<float*>(up(es));
+    rmsnorm_rows_q8w(dx, static_cast<float*>(dw), n, de8, des, dri, nullptr);   // for its 1 / rms
+    router_rows_x(static_cast<uint16_t*>(drw), dx, dri, static_cast<float*>(dw), n, dl2, nullptr);
+    CK(cudaMemcpy(l2.data(), dl2, l2.size() * 4, cudaMemcpyDeviceToHost));
+    for (int terms = 1; terms <= 2; ++terms) {
+        rmsnorm_rows_n4(dx, static_cast<float*>(dw), n, dq2, ds2, nullptr, terms);
+        rmsnorm_router_rows_n4(dx, static_cast<float*>(dw), static_cast<uint16_t*>(drw), n, dq1, ds1, dl1, nullptr, terms);
+        CK(cudaGetLastError());
+        CK(cudaMemcpy(q1.data(), dq1, q1.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(q2.data(), dq2, q2.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(s1.data(), ds1, s1.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(s2.data(), ds2, s2.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(l1.data(), dl1, l1.size() * 4, cudaMemcpyDeviceToHost));
+        size_t bits = 0;
+        double far = 0, big = 0;
+        for (size_t i = 0; i < l1.size(); ++i)
+            bits += l1[i] != l2[i], far = std::max(far, std::fabs(static_cast<double>(l1[i]) - l2[i])), big = std::max(big, std::fabs(static_cast<double>(l2[i])));
+        const bool same = q1 == q2 && s1 == s2 && bits == 0;
+        if (!same) ++failures;
+        std::printf("norm and router, %5d rows, %d term%s: rows %s, logits (up to %.1f) %zu of %zu not bit-equal, by up to %.1e  %s\n", n, terms,
+                    terms > 1 ? "s" : "", q1 == q2 && s1 == s2 ? "equal" : "DIFFER", big, bits, l1.size(), far, same ? "PASS" : "FAIL");
+    }
+    for (void* d : {drw, static_cast<void*>(dl1), static_cast<void*>(dl2), static_cast<void*>(dri), static_cast<void*>(de8), static_cast<void*>(des)})
+        CK(cudaFree(d));
+    for (void* d : {static_cast<void*>(dx), dw, dwt, di, doq, dos, dyq, dys, static_cast<void*>(dq1), static_cast<void*>(ds1),
+                    static_cast<void*>(dq2), static_cast<void*>(ds2)})
+        CK(cudaFree(d));
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -669,6 +995,21 @@ int main() {
     f8_grouped_case(rng, 192, 320, {0, 1, 63, 127, 128, 129, 0, 7, 257, 2}, 2, {GemmEpi::store_f32}, true);
     f8_grouped_case(rng, 1856, 2688, {40, 0, 3, 97, 130, 12, 300}, 1, {GemmEpi::relu2_f16}, true);
     f8_grouped_case(rng, 2688, 1856, {40, 0, 3, 97, 130, 12}, 0, {GemmEpi::store_f32}, false);
+#ifdef NIBBLER_N1X
+    std::printf("4-bit form\n");
+    // One stage of K, partial tiles both ways, one row, odd rows; then the engine's shapes, in_proj with its split.
+    n4_case(rng, 192, 320, 1, {}, 0, {GemmEpi::store_f32, GemmEpi::add_f32, GemmEpi::store_f16}, true);
+    n4_case(rng, 320, 64, 77, {}, 0, {GemmEpi::store_f32, GemmEpi::store_f16}, true);
+    n4_case(rng, 10304, 2688, 37, {}, 0, {GemmEpi::store_f16}, false, 10240);
+    n4_case(rng, 2688, 4096, 300, {}, 0, {GemmEpi::add_f32}, false);
+    n4_case(rng, 3712, 2688, 333, {}, 0, {}, true);
+    // Grouped: empty groups and padded tiles, around the tile height, several tiles; the experts' up and down.
+    n4_case(rng, 192, 320, 0, {0, 1, 63, 127, 128, 129, 0, 7, 257, 2}, 2, {GemmEpi::store_f16}, true);
+    n4_case(rng, 1856, 2688, 0, {40, 0, 3, 97, 130, 12, 300}, 1, {}, true);
+    n4_case(rng, 2688, 1856, 0, {40, 0, 3, 97, 130, 12}, 0, {GemmEpi::store_f16}, true);
+    combine_norm_case(rng, 1);
+    combine_norm_case(rng, 333);
+#endif
     std::printf("%s (%d failed)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
 }

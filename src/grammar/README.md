@@ -5,25 +5,22 @@ calls: the server writes a grammar for what the answer may be, compiles it once,
 writes to the ids that keep the text inside the grammar. Requests without one run exactly as before (same bits, no
 extra work per round).
 
-**In the Cascade fork this component is not in use.** It is written for Qwen4's 248,320-id vocabulary, whose added
-tokens come after the base tokens. Nemotron-Labs-Cascade-3 has 131,072 ids, and its added tokens are the first 1,000.
-The fork builds `src/grammar` only because the server links it. `gbnf.cpp` refuses to compile anything for a
-tokenizer with added tokens at the front ("structured output is not available for this model's vocabulary"), and it
-uses `vocab_size()` where upstream has `base_tokens()`. The Cascade-3 engine reports `Engine::grammar()` false, so
-the server refuses JSON formats with a 400 and ignores `strict` on tools before any grammar is written
-(src/server/README.md, "In the Cascade fork"). `tests/grammar` is not built. Porting the component would mean
-building the matcher over Cascade-3's base tokens and masking rows inside the engine's decode and verify graphs.
-That has not been measured or planned. The rest of this README describes upstream's Qwen4
-version.
+**In the Cascade fork** the component is upstream's, moved to Cascade-3's vocabulary (2026-12-25): 131,072 ids whose first
+1,000 are the added tokens, so text matches the ids from 1000 on (upstream: added tokens after the base tokens). The
+tags are `<|im_end|>` 11, `<tool_call>` 14, `</tool_call>` 15; the call format is the same XML form as Qwen4's. The GPU's
+sampler knows no grammar there: the engine takes the model's choice, and one the State refuses is drawn again on the CPU
+from the same logits among `fill`'s ids; drafts are cut at the first id the State refuses (src/nh/engine/README.md). So
+"the engine masks a row" below reads "the engine draws again when it has to". The measured tables below are upstream's, on
+Qwen4's 248,320 ids; this vocabulary's numbers stand under "Tests".
 
 ## The parts
 
 | File | What | Built by |
 |---|---|---|
 | `constraint.h` | `Program` (compiled, shared) and `State` (per request: `accept`, `rollback`, `fill`, `done`), the engine's view | contract |
-| `gbnf.h` / `gbnf.cpp` + own files | GBNF text -> `Program` over Qwen4's 248,320 ids: the fast matcher and its masks | grammar engine |
+| `gbnf.h` / `gbnf.cpp` + own files | GBNF text -> `Program` over the model's ids: the fast matcher and its masks | grammar engine |
 | `json_schema.h` / `json_schema.cpp` + own files | JSON schema -> GBNF rules; any JSON; whole response_format grammars | schema compiler |
-| `tool_calls.h` / `tool_calls.cpp` | tools -> GBNF rules in Qwen4's call format; tool_choice grammars | tool grammar |
+| `tool_calls.h` / `tool_calls.cpp` | tools -> GBNF rules in the model's call format; tool_choice grammars | tool grammar |
 | `src/server/engine_api.h` `GrammarSpec` | a request's grammar and when it starts | contract |
 | `src/server/structured.h` | the request's fields, which grammar it gets, the grammar text by its inputs and the Program by its text (both cached, one compile per text at a time), the refusals (src/server/README.md "Structured output") | server |
 
@@ -47,8 +44,8 @@ describes it) plus token terminals and state loops:
 - `[...]`: one Unicode character (all the bytes of its UTF-8 form) in the set; ranges `a-z`, the same escapes (`\]`,
   `\-` and `\^` for those characters themselves), `[^...]` for the complement (any valid UTF-8 character not listed).
   Surrogates are taken out of ranges. `.`: any valid UTF-8 character.
-- `<[ID]>`: exactly the token with id ID (a special token, 248044 and up: `<|im_end|>` 248046, `<tool_call>` 248058,
-  `</tool_call>` 248059). Text terminals match the bytes of base tokens (ids below 248044) only; a special token is
+- `<[ID]>`: exactly the token with id ID (a special token; here ids below 1000: `<|im_end|>` 11, `<tool_call>` 14,
+  `</tool_call>` 15). Text terminals match the bytes of base tokens (ids from 1000 on) only; a special token is
   never matched by text.
 - No left recursion (`a ::= a "x"` is an error); right recursion and nesting are fine (JSON's arrays and objects).
 - State loops (ours; the tool-call guard writes them, "Tool calls"): `@{m,n} s` (also `@{m}`, `@{m,}`) runs m..n
@@ -109,8 +106,9 @@ masking: `<|im_end|>` for an answer, `</tool_call>` for one call's body.
    (Moore's partition refinement, cut off after 128 rounds). All walks together may take 2,000M units, trie steps
    and the closure steps through calls and returns ("grammar too expensive"), and the whole compile 1.5 s
    (`BuildOptions::max_ms`, checked in both steps): a grammar too costly for the engine is refused in about a second
-   and a half at most, with that message (5,000 strings each followed by other text: 0.9-1.2 s, by the work
-   limit). `CompileStats::timed_out` marks a refusal by the time limit alone, which a busy machine can cause: the
+   and a half at most, with that message (upstream: 5,000 strings each followed by other text, 0.9-1.2 s, by the work
+   limit; with this vocabulary's smaller trie they compile, 1,361M units in 1.1-1.2 s, and 2,500 strings of two readings
+   each, 1,900M units, are refused by the time limit). `CompileStats::timed_out` marks a refusal by the time limit alone, which a busy machine can cause: the
    server keeps other refusals by text and refuses them again at once, but compiles such a text again.
 4. **State** (`gbnf_state`): the set of configurations (node, stack). Stacks are interned as shared frames, so equal
    stacks have equal ids and comparing two sets is cheap.
@@ -296,7 +294,7 @@ The body after `<tool_call>` (the engine starts the grammar right after it):
 ```
 \n<function=NAME>\n
 <parameter=KEY>\nVALUE\n</parameter>\n      one block per argument
-</function>\n<[248059]>
+</function>\n<[15]>
 ```
 
 - NAME is one of the offered tools (the reply parser takes the last of a name; names with `>` cannot be written:
@@ -444,11 +442,25 @@ bound the up lists are walked ("Known costs"); every median and p99 is within th
 
 ## Tests (tests/grammar)
 
-- `gbnf_tests [model folder] [parse|recognize|masks|speed]`: the engine on Qwen4's vocabulary against its own
-  reference matcher (`gbnf_ref.h`): parse errors (state loops' among them), recognition, every fill over all 248,320
+**In the Cascade fork** (2026-12-25, Windows, Cascade-3's tokenizer; the machine had other work):
+
+| Test | Result |
+|---|---|
+| `gbnf_tests` | 103,499 checks, 0 failed, 18 s; 14,959 states, each mask over all 131,072 ids equal to the reference's |
+| `grammar_cross_tests` | 81,032 checks, 0 failed; 1.98 billion ids compared with the oracle, 0 mismatches |
+| `schema_tests` | 290,966 checks, 0 failed, 6 s |
+| `toolgrammar_tests` | 71,491 checks, 0 failed, 4 s |
+
+The vocabulary is half the size, and so are the costs: any JSON compiles in 2.8 ms (71 KB), the object schema in 4.2 ms
+(105 KB), the 60-property object in 6.9 ms (229 KB), a tool call in 5.3 ms (43 KB), the state loops in 43-46 ms (671-737
+KB); a cold `fill` takes 0.1 to 5.5 us (median), `accept` 0.2 us.
+
+- `gbnf_tests [model folder] [parse|recognize|masks|speed]`: the engine on the model's vocabulary against its own
+  reference matcher (`gbnf_ref.h`): parse errors (state loops' among them), recognition, every fill over all
   ids at states of random walks through 11 test grammars (two with state loops), rollback, special tokens and UTF-8,
   counted repetitions up to `(("a"{1000}){1000}){1000}`,
-  a grammar too costly refused by `compile_gbnf`'s own limits within 2.5 s, and the speed of compile / fill / accept /
+  the limits (5,000 strings compile, in under 1.5 s of a thread's own processor time, since a busy machine stretches the
+  clock; 2,500 strings of two readings are refused by the clock, a 20 ms deadline is kept), and the speed of compile / fill / accept /
   rollback ("Measured on the engine's own grammars").
 - `grammar_cross_tests [model folder] [--paths N] [--seconds S] [--only NAME]`: the engine against the schema
   compiler's oracle (`gbnf_oracle`), two parts written apart, on the grammars the server writes: the response_format
@@ -458,7 +470,7 @@ bound the up lists are walked ("Known costs"); every median and p99 is within th
   is peeled off, a repeated group with `<`, JSON strings in an array), all 10 tools as one call's body, create_event
   and write_markup alone). Paths of real token ids, picked from `fill()` (any id, a short one or one with a closing
   character) or tokenized from the
-  oracle's own sentences: at every state the engine's mask equals the oracle's over all 248,320 ids (the oracle's `Chart` walks the
+  oracle's own sentences: at every state the engine's mask equals the oracle's over all ids (the oracle's `Chart` walks the
   vocabulary sorted by bytes, prefixes shared; special ids one by one), `done()` equals the oracle's full match, and fill
   keeps its contract (an ascending list within the cap, else a mask of more); a path that reaches `done()` matches the
   oracle's whole-text run and its JSON holds to the schema (`schema_check`), or its calls are read back by

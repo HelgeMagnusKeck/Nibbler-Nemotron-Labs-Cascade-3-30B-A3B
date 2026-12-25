@@ -37,6 +37,7 @@ constexpr int32_t kImEnd = 11;        // Cascade-3: <|im_end|>
 constexpr int32_t kEndOfText = 2;     // </s>
 constexpr int32_t kThink = 12;
 constexpr int32_t kThinkEnd = 13;
+constexpr int32_t kToolCallEnd = 15;
 
 struct Job {
     SlotId id = 0;
@@ -56,6 +57,7 @@ struct Job {
     bool name_armed = false;
     int64_t overridden = 0;
     size_t seen_at = 0;   // its entry in Impl::seen (by submit count), for names_overridden
+    bool one_call = false;   // RequestSpec::one_call, where it applies: the first </tool_call> outside the thinking ends it
 
     // RequestSpec::grammar (structured output): the State the rows are held to while `gactive`; armed at once (now),
     // after the thinking's </think> and the engine's own `after` (after_think), or by each trigger (on_trigger)
@@ -144,14 +146,33 @@ TokenInfo made_up_info(int32_t id, int32_t n_top) {
 
 constexpr int32_t kNameOff = -3;
 
-// fake:callname=NAME: the name, or empty
-std::string_view callname(std::string_view text) {
-    const size_t at = text.rfind("fake:callname=");
+// key + NAME (fake:callname=, fake:thinkcall=): the name, or empty
+std::string_view name_after(std::string_view text, std::string_view key) {
+    const size_t at = text.rfind(key);
     if (at == std::string_view::npos) return {};
-    const size_t b = at + 14;
+    const size_t b = at + key.size();
     size_t e = b;
-    while (e < text.size() && (std::isalnum(static_cast<unsigned char>(text[e])) || text[e] == '_' || text[e] == '-' || text[e] == '.')) ++e;
+    while (e < text.size() && (std::isalnum(static_cast<unsigned char>(text[e])) || text[e] == '_' || text[e] == '-' ||
+                               text[e] == '.' || text[e] == '+'))
+        ++e;
     return text.substr(b, e - b);
+}
+
+// fake:callname=NAME, a "+" in it written as a space (a name that is no function name: "look+first")
+std::string callname(std::string_view text) {
+    std::string n(name_after(text, "fake:callname="));
+    std::replace(n.begin(), n.end(), '+', ' ');
+    return n;
+}
+
+// The answer the turn being written already holds (a later pass's prompt): the text after the turn's </think>, or
+// after its header line without one, newlines at its start left out.
+std::string_view answer_so_far(std::string_view turn) {
+    size_t at = turn.rfind("</think>");
+    at = at != std::string_view::npos ? at + 8 : turn.find('\n');
+    if (at == std::string_view::npos) return {};
+    while (at < turn.size() && turn[at] == '\n') ++at;
+    return turn.substr(at);
 }
 
 // fake:say=TEXT: the answer's text, to the end of its message (empty: none)
@@ -277,57 +298,87 @@ struct FakeEngine::Impl {
 #endif
     }
 
-    // The text of a call to the tool `want` (the first tool when empty) of the prompt's tool block, with its first
-    // required (else first) parameter set to a value of its type; empty without such a tool.
-    static std::string call_body(std::string_view text, std::string_view want) {
-        size_t at = text.find("\n<tools>\n");
-        if (at == std::string_view::npos) return {};
-        const size_t end = text.find("\n</tools>", at);
-        at += 9;
-        while (at < end) {
-            const size_t e = text.find('\n', at);
-            if (e == std::string_view::npos || e > end + 1) break;
-            json::Document doc;
-            if (doc.parse(text.substr(at, e - at))) {
-                const json::Value& root = doc.root();
-                const json::Value& fn = root["function"].is_object() ? root["function"] : root;
-                const std::string_view name = fn["name"].as_string();
-                if (!name.empty() && (want.empty() || want == name)) {
-                    const json::Value& params = fn["parameters"];
-                    std::string body = "<tool_call>\n<function=" + std::string(name) + ">\n";
-                    std::string_view key;
-                    if (params["required"].size() > 0) key = params["required"][0].as_string();
-                    if (key.empty() && params["properties"].members().size() > 0) key = params["properties"].members()[0].key;
-                    if (!key.empty()) {
-                        const std::string_view type = params["properties"][key]["type"].as_string();
-                        const char* value = type == "integer" ? "1"
-                                            : type == "number"  ? "1.5"
-                                            : type == "boolean" ? "true"
-                                            : type == "array"   ? "[]"
-                                            : type == "object"  ? "{}"
-                                                                : "fake";
-                        body += "<parameter=" + std::string(key) + ">\n" + value + "\n</parameter>\n";
-                    }
-                    return body + "</function>\n</tool_call>";
-                }
-            }
-            at = e + 1;
+    // The text between `open` and `close` in `block`, from `at` on; empty without them.
+    static std::string_view between(std::string_view block, std::string_view open, std::string_view close, size_t at = 0) {
+        const size_t b = block.find(open, at);
+        if (b == std::string_view::npos) return {};
+        const size_t e = block.find(close, b + open.size());
+        return e == std::string_view::npos ? std::string_view() : block.substr(b + open.size(), e - b - open.size());
+    }
+
+    // The offered tools as the prompt's tool block has them, one <function> element each (src/chat/encoder.cpp).
+    static std::vector<std::string_view> offered(std::string_view text) {
+        std::vector<std::string_view> tools;
+        const size_t at = text.find("\n<tools>\n<function>\n");
+        if (at == std::string_view::npos) return tools;
+        const size_t end = text.find("\n</function>\n</tools>", at);
+        if (end == std::string_view::npos) return tools;
+        std::string_view block = text.substr(at + 8, end + 13 - at - 8);   // from "\n<function>" to the last "\n</function>"
+        for (;;) {
+            const size_t e = block.find("\n</function>");
+            if (e == std::string_view::npos) return tools;
+            tools.push_back(block.substr(0, e));
+            block.remove_prefix(e + 12);
         }
-        return {};
+    }
+
+    // The text of a call to the tool `want` (empty: the offered tools' `index`-th, counted round) of the prompt's tool
+    // block, with its first required (else first) parameter set to a value of its type; empty without such a tool.
+    static std::string call_body(std::string_view text, std::string_view want, int64_t index = 0) {
+        const std::vector<std::string_view> tools = offered(text);
+        if (tools.empty()) return {};
+        std::string_view tool = tools[static_cast<size_t>(index) % tools.size()];
+        if (!want.empty()) {
+            tool = {};
+            for (const std::string_view t : tools)
+                if (between(t, "<function>\n<name>", "</name>") == want) tool = t;
+            if (tool.empty()) return {};
+        }
+        std::string body = "<tool_call>\n<function=" + std::string(between(tool, "<function>\n<name>", "</name>")) + ">\n";
+        std::string key;
+        json::Document required;
+        if (required.parse(between(tool, "\n<required>", "</required>")) && required.root().size() > 0)
+            key = required.root()[0].as_string();
+        if (key.empty()) key = between(tool, "\n<parameter>\n<name>", "</name>");
+        if (!key.empty()) {
+            const std::string head = "\n<parameter>\n<name>" + key + "</name>\n<type>";
+            const std::string_view type = between(tool, head, "</type>");
+            const char* value = type == "integer" ? "1"
+                                : type == "number"  ? "1.5"
+                                : type == "boolean" ? "true"
+                                : type == "array"   ? "[]"
+                                : type == "object"  ? "{}"
+                                                    : "fake";
+            body += "<parameter=" + key + ">\n" + value + "\n</parameter>\n";
+        }
+        return body + "</function>\n</tool_call>";
     }
 
     // The rest of a forced call after `opening` (ending in "<function" or "<function=NAME>\n"): to the opening's tool,
     // or to fake:callname's when the opening leaves the name to the model. Empty: no such tool.
     static std::string forced_rest(std::string_view text, std::string_view opening) {
+        opening.remove_prefix(std::min(opening.find_first_not_of('\n'), opening.size()));
         std::string_view want;
         if (const size_t f = opening.find("<function="); f != std::string_view::npos) {
             const size_t e = opening.find('>', f);
             if (e != std::string_view::npos) want = opening.substr(f + 10, e - f - 10);
-        } else if (const std::string_view wish = callname(text); !wish.empty() && opening.ends_with("<function")) {
-            return "=" + std::string(wish) + ">\n</function>\n</tool_call>";
+        } else if (const std::string wish = callname(text); !wish.empty() && opening.ends_with("<function")) {
+            return "=" + wish + ">\n</function>\n</tool_call>";
         }
         const std::string body = call_body(text, want);
-        return body.starts_with(opening) ? body.substr(opening.size()) : std::string();
+        return body.starts_with(opening) ? body.substr(opening.size()) + more_calls(text) : std::string();
+    }
+
+    // fake:calls=N: the calls after the first, "\n" + a call each, to the offered tools in turn (the 2nd, the 3rd, ...).
+    static std::string more_calls(std::string_view text) {
+        const int64_t calls = directive(text, "fake:calls=", 1);
+        std::string s;
+        for (int64_t k = 1; k < calls; ++k) {
+            const std::string body = call_body(text, {}, k);
+            if (body.empty()) break;
+            s += "\n" + body;
+        }
+        return s;
     }
 
     // A planned id the name constraint refuses: the model's wish is overridden by the first offered name that goes on
@@ -410,16 +461,29 @@ struct FakeEngine::Impl {
                 j.head.push_back(kImEnd);
                 return;
             }
+            if (const std::string_view tc = name_after(text, "fake:thinkcall="); !tc.empty()) {
+                std::string body = call_body(text, tc);
+                if (body.empty()) body = "<tool_call>\n<function=" + std::string(tc) + ">\n</function>\n</tool_call>";
+                tok.encode_with_special("\n" + body + "\n", j.head);
+            }
             j.head.push_back(kThinkEnd);
         }
 
-        // A call to the first tool when the conversation ends with a user turn (fake:callname: to that name).
+        // A call to the first tool when the conversation ends with a user turn (fake:callname: to that name), and
+        // fake:calls' further calls; "\n" before it, as this model writes it.
+        // A later pass whose prompt already holds the start of that answer (the server went on after the engine's
+        // one-call stop) gets the rest of it.
         if (role == "user" && !nocall) {
-            const std::string_view wish = callname(text);
+            const std::string wish = callname(text);
             const std::string body = wish.empty() ? call_body(text, {})
-                                                  : "<tool_call>\n<function=" + std::string(wish) + ">\n</function>\n</tool_call>";
+                                                  : "<tool_call>\n<function=" + wish + ">\n</function>\n</tool_call>";
             if (!body.empty()) {
-                tok.encode_with_special(body, j.head);
+                std::string rest = body + more_calls(text);
+                if (const std::string_view so_far = answer_so_far(turn); !so_far.empty() && rest.starts_with(so_far))
+                    rest.erase(0, so_far.size());
+                else
+                    rest.insert(0, 1, '\n');
+                tok.encode_with_special(rest, j.head);
                 return;
             }
         }
@@ -514,6 +578,7 @@ struct FakeEngine::Impl {
                     s.s.names_overridden = j.overridden;
                     s.s.grammar_refused = j.grefused;
                     s.s.grammar_done = j.gdone;
+                    s.s.written = j.emitted;
                 }
         }
         Sink* sink = j.sink;
@@ -699,7 +764,7 @@ struct FakeEngine::Impl {
             ++j.pos;
             j.written.push_back(id);
             grammar_note(j, id);
-            if (id == kImEnd || id == kEndOfText ||
+            if (id == kImEnd || id == kEndOfText || (j.one_call && !j.in_think && id == kToolCallEnd) ||
                 std::find(j.stop_ids.begin(), j.stop_ids.end(), id) != j.stop_ids.end()) {
                 over = true;
                 end = FinishReason::stop;
@@ -968,15 +1033,21 @@ Result<SlotId> FakeEngine::submit(const RequestSpec& spec, Sink* sink) {
     seen.cache_salt.assign(spec.cache_salt);
     j->cache = spec.cache_prompt;
     seen.cache_prompt = spec.cache_prompt;
+    seen.watched = spec.watched;
     j->prediction.assign(spec.prediction.begin(), spec.prediction.end());
     seen.prediction = j->prediction;
+    seen.views.assign(spec.views.begin(), spec.views.end());
     if (spec.call_names && !spec.call_names->empty()) {
         j->names = spec.call_names;
         j->name_state = spec.call_names_now ? 0 : kNameOff;
         seen.call_names = spec.call_names->names().size();
         seen.call_names_now = spec.call_names_now;
     }
-    if (spec.grammar.program) {   // structured output: the rows are held as the real engine holds them
+    if (spec.grammar.program && impl_->opt.ignore_grammar) {
+        seen.grammar = true;
+        seen.grammar_start = static_cast<int>(spec.grammar.start);
+        seen.grammar_trigger = spec.grammar.trigger;
+    } else if (spec.grammar.program) {   // structured output: the rows are held as the real engine holds them
         using Start = RequestSpec::GrammarSpec::Start;
         j->gprogram = spec.grammar.program;
         j->gstart = spec.grammar.start;
@@ -998,6 +1069,8 @@ Result<SlotId> FakeEngine::submit(const RequestSpec& spec, Sink* sink) {
         j->close.assign(t.close.begin(), t.close.end());
         j->after.assign(t.after.begin(), t.after.end());
     }
+    seen.one_call = spec.one_call;
+    j->one_call = spec.one_call && !impl_->opt.ignore_one_call && (!spec.think.thinking || impl_->opt.think_control);
     j->t_submit = mono_ms();
     impl_->plan(*j);
     SlotId id;

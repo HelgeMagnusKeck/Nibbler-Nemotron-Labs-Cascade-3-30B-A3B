@@ -17,18 +17,10 @@ std::shared_ptr<const Program> compile_gbnf(std::string_view text, const chat::T
                                             CompileStats* stats) {
     const auto t0 = std::chrono::steady_clock::now();
     const text::Tokenizer& tok = vocab.tokenizer();
-    // Cascade fork: src/grammar takes Qwen4's layout (byte tokens below base_tokens(), added tokens from there up).
-    // Cascade-3's added tokens come first, so nothing is compiled for a vocabulary that has any; the server asks for
-    // nothing with the Cascade-3 engine either (engine_api.h Engine::grammar). Without added tokens every id is a byte
-    // token, and vocab_size() is what base_tokens() would be.
-    if (tok.special_count() > 0) {
-        err = "structured output is not available for this model's vocabulary (src/grammar is Qwen4's)";
-        return nullptr;
-    }
     gbnf::Ast ast;
-    gbnf::ParseLimits limits;
-    limits.special_lo = tok.vocab_size();
-    limits.special_hi = tok.vocab_size();
+    gbnf::ParseLimits limits;   // the added tokens come first in this vocabulary, the byte tokens after them
+    limits.special_lo = 0;
+    limits.special_hi = tok.special_count();
     if (!gbnf::parse(text, limits, ast, err)) return nullptr;
     auto prog = std::make_shared<gbnf::Compiled>();
     const gbnf::BuildOptions options;
@@ -47,7 +39,7 @@ std::shared_ptr<const Program> compile_gbnf(std::string_view text, const chat::T
     if (!gbnf::build_masks(prog->m, *trie, 0, options.max_walk_cost, prog->masks, err, gbnf::kGroupFrom, &walk_budget))
         return refused();
     prog->tok = &tok;
-    prog->base_tokens = tok.vocab_size();   // Cascade fork: see the top
+    prog->first_byte = tok.special_count();
     prog->vocab = tok.vocab_size();
     if (stats) {
         stats->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

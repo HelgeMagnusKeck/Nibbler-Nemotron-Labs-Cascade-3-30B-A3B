@@ -18,10 +18,11 @@ void sse(std::string& out, std::string_view name, std::string_view data) {
     out += "\n\n";
 }
 
-// The joined compact pieces of a call as Python's json.dumps of the parsed value; false if they do not parse.
-bool spaced_json(std::string_view compact, std::string& out) {
+// The joined compact pieces of a call as Python's json.dumps of the parsed value; false if they are no JSON object
+// (a tool_use block's input must be one).
+bool spaced_object(std::string_view compact, std::string& out) {
     json::Document doc;
-    if (!doc.parse(compact.empty() ? std::string_view("{}") : compact)) return false;
+    if (!doc.parse(compact.empty() ? std::string_view("{}") : compact) || !doc.root().is_object()) return false;
     JsonOut(out).value(doc.root());
     return true;
 }
@@ -73,8 +74,10 @@ public:
         sse(out, "content_block_delta", s);
     }
 
-    void call_end(std::string&, uint32_t, bool complete) override {
-        if (open_ == Kind::tool) blocks_.back().complete = complete;
+    void call_end(std::string&, uint32_t, bool complete, std::string_view raw) override {
+        if (open_ != Kind::tool) return;
+        blocks_.back().complete = complete;
+        blocks_.back().raw.assign(raw);
     }
 
     void keepalive(std::string& out) override { out += ": keep-alive\n\n"; }
@@ -105,18 +108,26 @@ public:
         j.obj();
         head(j);
         j.key("content").arr();
+        bool tool_use = false;
         for (const Block& b : blocks_) {
             if (b.kind == Kind::thinking) {
                 j.obj().kv("type", "thinking").kv("thinking", b.text).kv("signature", "").end_obj();
             } else if (b.kind == Kind::text) {
                 j.obj().kv("type", "text").kv("text", b.text).end_obj();
-            } else {
+            } else if (b.complete) {
+                // A tool_use block's input is a JSON object; arguments that are none (a bare value, broken JSON) go
+                // out as the model wrote the call, in a text block, instead of a block the client cannot read.
                 std::string input;
-                if (!b.complete || !spaced_json(b.text, input)) continue;   // a call the cap cut off has no input
-                j.obj().kv("type", "tool_use").kv("id", b.id).kv("name", b.name).key("input").raw(input).end_obj();
-            }
+                if (spaced_object(b.text, input)) {
+                    j.obj().kv("type", "tool_use").kv("id", b.id).kv("name", b.name).key("input").raw(input).end_obj();
+                    tool_use = true;
+                } else {
+                    j.obj().kv("type", "text").kv("text", b.raw).end_obj();
+                }
+            }   // a call the cap cut off has no input: left out
         }
-        j.end_arr().kv("stop_reason", stop_reason(e));
+        // tool_use only with a tool_use block to answer
+        j.end_arr().kv("stop_reason", e.reason == "tool_calls" && !tool_use ? std::string_view("end_turn") : stop_reason(e));
         stop_sequence(j, e);
         j.key("usage").obj().kv_int("input_tokens", e.prompt_tokens - e.cached_tokens).kv_int("output_tokens", e.completion_tokens);
         j.kv_int("cache_read_input_tokens", e.cached_tokens).end_obj();
@@ -130,6 +141,7 @@ private:
     struct Block {
         Kind kind;
         std::string text, id, name;   // text: the thinking, the text, or a call's compact JSON pieces
+        std::string raw;              // a call as the model wrote it (call_end)
         bool complete = false;
     };
 
@@ -260,7 +272,7 @@ public:
         }
     }
 
-    void call_end(std::string& out, uint32_t, bool complete) override {
+    void call_end(std::string& out, uint32_t, bool complete, std::string_view) override {
         if (!open_ || !complete) return;
         Item& it = items_.back();
         if (it.type == Type::custom) {

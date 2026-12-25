@@ -2,7 +2,8 @@
 // case, for chunks of 512 / 2048 / 8192 rows at p0 = 0, 8192, 32768 and 131072 - n (ms, and TFLOPS of the causal work:
 // 4 * 128 * 32 per row and key it sees); kv_append_rows; and for scale the GPU's FP16 mma.sync peak with FP32 sums and
 // with FP16 sums at the start and the end (the laptop's clock moves by 10-20 % between runs). `fattn_bench k8`:
-// attn_prefill_pv16 against attn_prefill_k8 (K as kv8 codes, Q K in int32) instead.
+// attn_prefill_pv16 against attn_prefill_k8 (K as kv8 codes, Q K in int32) instead. A second and a third argument:
+// only that n and that p0. (On the N1X attn_prefill is a kernel of its own, fattn.cu.)
 #include "src/nh/fattn/fattn.h"
 
 #include <cuda_fp16.h>
@@ -113,7 +114,9 @@ double peak_tflops(Timer& tm, float* sink) {
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // every line out at once, also when gpu.ps1 stops the run
-    const bool k8 = argc > 1 && std::string_view(argv[1]) == "k8";
+    const bool e4 = argc > 1 && std::string_view(argv[1]) == "e4";   // the N1X's cheaper form against pv16
+    const bool k8 = e4 || (argc > 1 && std::string_view(argv[1]) == "k8");
+    const int only_n = argc > 2 ? std::atoi(argv[2]) : 0, only_p0 = argc > 3 ? std::atoi(argv[3]) : -1;
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, 0));
     std::printf("fattn_bench: %s, %d SMs\n", prop.name, prop.multiProcessorCount);
@@ -131,6 +134,13 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&k8c, static_cast<size_t>(kMaxCtx) * kKV));
     CK(cudaMalloc(&k8s, static_cast<size_t>(kMaxCtx) * 8));
     fill8_kernel<<<1024, 256>>>(k8c, static_cast<size_t>(kMaxCtx) * kKV, k8s, static_cast<size_t>(kMaxCtx) * 4);
+#ifdef NIBBLER_N1X
+    uint8_t* v4;
+    float* v4s;
+    CK(cudaMalloc(&v4, fp4::nh::v4_bytes(kMaxCtx)));
+    CK(cudaMalloc(&v4s, fp4::nh::v4_scales(kMaxCtx) * 4));
+    fp4::nh::v4_decode_rows(k8c, k8s, 0, kMaxCtx, v4, v4s, nullptr);
+#endif
     if (scratch_bytes) CK(cudaMalloc(&scratch, scratch_bytes));
     fill_kernel<<<1024, 256>>>(qkv, static_cast<size_t>(kMaxN) * kLdq, 1);
     fill_kernel<<<1024, 256>>>(kc, static_cast<size_t>(kMaxCtx) * kKV, 2);
@@ -154,13 +164,20 @@ int main(int argc, char** argv) {
     }
 
     if (k8)
-        std::printf("%6s %7s %12s %8s %12s %8s %9s\n", "n", "p0", "pv16 ms", "TFLOPS", "k8 ms", "TFLOPS", "k8/pv16");
+        std::printf("%6s %7s %12s %8s %12s %8s %9s\n", "n", "p0", "pv16 ms", "TFLOPS", e4 ? "e4 ms" : "k8 ms", "TFLOPS",
+                    e4 ? "e4/pv16" : "k8/pv16");
     else
         std::printf("%6s %7s %12s %8s %12s %8s %9s\n", "n", "p0", "f32 ms", "TFLOPS", "pv16 ms", "TFLOPS", "pv16/f32");
     for (int n : {512, 2048, 8192}) {
+        if (only_n > 0 && n != only_n) continue;
         for (int p0 : {0, 8192, 32768, kMaxCtx - n}) {
+            if (only_p0 >= 0 && p0 != only_p0) continue;
             const double flop = 4.0 * 128 * 32 * (static_cast<double>(n) * p0 + 0.5 * n * (n + 1.0));
             auto run = [&](bool pv16) {   // with k8: false = pv16, true = k8
+#ifdef NIBBLER_N1X
+                if (e4 && pv16)
+                    return fp4::nh::attn_prefill_e4(qkv, kLdq, k8c, k8s, v4, v4s, p0, n, out, kLdo, scratch, nullptr);
+#endif
                 if (k8 && pv16)
                     fp4::nh::attn_prefill_k8(qkv, kLdq, k8c, k8s, vc, p0, n, out, kLdo, scratch, nullptr);
                 else if (pv16 || k8)

@@ -1,7 +1,7 @@
 // attn_dec_tests - decode attention (src/nh/kernels.h attn_step: KV append plus attention of 1..8 rows over the FP16
-// or the kv8 cache) against a CPU reference in double: rows on and beside the 16-key steps and 256-key ranges, short
-// and long contexts, flat (q ~ N(0,1)) and peaked (q ~ N(0,36)) softmax. Unwritten cache rows hold NaN, so a read
-// past a row's own position shows. kv8: the cache comes from a CPU quantiser of the same form (src/nh/kv8.cuh), the
+// or the kv8 cache; src/nh/verify.h attn_rows for the wide verify steps' 9..64) against a CPU reference in double: rows
+// on and beside the 16-key steps and 256-key ranges, short and long contexts, flat (q ~ N(0,1)) and peaked
+// (q ~ N(0,36)) softmax. Unwritten cache rows hold NaN, so a read past a row's own position shows. kv8: the cache comes from a CPU quantiser of the same form (src/nh/kv8.cuh), the
 // reference uses its decoded values, and the codes and scales the append writes must equal the CPU's bit for bit.
 // Prints every case; exits 0 when all pass.
 #include "src/nh/kernels.h"
@@ -10,14 +10,18 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "src/nh/nh.h"
+#include "src/nh/verify.h"
 
 #define CK(x)                                                                                              \
     do {                                                                                                   \
@@ -33,6 +37,7 @@ using namespace fp4::nh;
 namespace {
 
 constexpr int kMaxCtx = 70000;
+constexpr int kMostRows = std::max(kMaxRows, kVerifyRows);
 constexpr int kGqa = kQHeads / kKVHeads;
 // |err| <= atol + rtol |ref|: Q and P are rounded to FP16 at the mma inputs (2^-11 relative each)
 constexpr double kAtol = 1e-3, kRtol = 2e-3;
@@ -109,9 +114,11 @@ int main() {
     CK(cudaMalloc(&v8, cache_n));
     CK(cudaMalloc(&ks, scale_n * 2));
     CK(cudaMalloc(&vs, scale_n * 2));
-    CK(cudaMalloc(&qkv, static_cast<size_t>(kMaxRows) * kQKV * 4));
-    CK(cudaMalloc(&part, static_cast<size_t>(kMaxRows) * 2 * ms * 16 * 130 * 4));
-    CK(cudaMalloc(&out, static_cast<size_t>(kMaxRows) * kQDim * 4));
+    CK(cudaMalloc(&qkv, static_cast<size_t>(kMostRows) * kQKV * 4));
+    size_t part_bytes = static_cast<size_t>(kMaxRows) * 2 * ms * 16 * 130 * 4;
+    if constexpr (kRowSteps) part_bytes = std::max(part_bytes, attn_rows_part(kMostRows));
+    CK(cudaMalloc(&part, part_bytes));
+    CK(cudaMalloc(&out, static_cast<size_t>(kMostRows) * kQDim * 4));
     CK(cudaMalloc(&pos, sizeof(int)));
     cudaStream_t s;
     CK(cudaStreamCreate(&s));
@@ -123,10 +130,13 @@ int main() {
     struct Case { int pos, rows; double qs; };
     const Case cases[] = {{0, 1, 1}, {1, 1, 1}, {14, 1, 1}, {15, 1, 6}, {16, 2, 1}, {63, 1, 1}, {64, 1, 6},
                           {255, 1, 1}, {256, 1, 1}, {257, 3, 6}, {1000, 8, 1}, {1000, 8, 6}, {4095, 1, 1},
-                          {4100, 5, 6}, {0, 8, 1}, {9, 7, 6}, {65000, 8, 1}, {69992, 8, 6}};
+                          {4100, 5, 6}, {0, 8, 1}, {9, 7, 6}, {65000, 8, 1}, {69992, 8, 6},
+                          {0, 64, 1}, {1, 9, 6}, {63, 16, 1}, {250, 17, 6}, {1000, 64, 6}, {4090, 33, 1}, {12000, 24, 6},
+                          {69991, 9, 1}};
     int failed = 0;
     for (const bool kv8 : {false, true})
     for (const Case& c : cases) {
+        if (c.rows > kMostRows) continue;
         const int n = c.pos + c.rows;   // positions written after the append
         // cache rows before pos random, the rest NaN (the append fills pos .. pos + rows - 1 from qkv)
         for (size_t i = 0; i < cache_n; ++i) hk[i] = hv[i] = 0x7e00;
@@ -188,8 +198,9 @@ int main() {
         }
         CK(cudaMemcpy(qkv, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(pos, &c.pos, sizeof(int), cudaMemcpyHostToDevice));
-        CK(cudaMemset(out, 0xff, static_cast<size_t>(kMaxRows) * kQDim * 4));
-        attn_step(qkv, kvl, pos, kMaxCtx, part, out, s, c.rows);
+        CK(cudaMemset(out, 0xff, static_cast<size_t>(kMostRows) * kQDim * 4));
+        if (c.rows <= kMaxRows) attn_step(qkv, kvl, pos, kMaxCtx, part, out, s, c.rows);
+        else if constexpr (kRowSteps) attn_rows(qkv, kvl, pos, c.rows, part, out, s);
         CK(cudaStreamSynchronize(s));
         CK(cudaGetLastError());
         bool codes_ok = true;   // kv8: the append's codes and scales against the CPU's
@@ -212,12 +223,15 @@ int main() {
         // reference: row r at position pos + r sees keys 0 .. pos + r
         double worst = 0.0, max_err = 0.0;
         bool nan = false;
-        std::vector<double> sc;
-        for (int r = 0; r < c.rows; ++r) {
-            const int len = c.pos + r + 1;
-            sc.resize(static_cast<size_t>(len));
-            for (int h = 0; h < kQHeads; ++h) {
-                const int g = h / kGqa;
+        std::mutex mu;
+        std::atomic<int> next{0};
+        auto work = [&] {   // one head of one row at a time, on every core
+            std::vector<double> sc;
+            double w = 0.0, m = 0.0;
+            bool bad = false;
+            for (int job; (job = next.fetch_add(1)) < c.rows * kQHeads;) {
+                const int r = job / kQHeads, h = job % kQHeads, len = c.pos + r + 1, g = h / kGqa;
+                sc.resize(static_cast<size_t>(len));
                 const float* q = hq.data() + static_cast<size_t>(r) * kQKV + static_cast<size_t>(h) * kHeadDim;
                 double mx = -1e300;
                 for (int j = 0; j < len; ++j) {
@@ -228,20 +242,28 @@ int main() {
                     mx = std::max(mx, sc[static_cast<size_t>(j)]);
                 }
                 double sum = 0.0;
-                for (int j = 0; j < len; ++j) sum += (sc[static_cast<size_t>(j)] = std::exp(sc[static_cast<size_t>(j)] - mx));
+                double o[kHeadDim] = {};
+                for (int j = 0; j < len; ++j) {
+                    const double e = std::exp(sc[static_cast<size_t>(j)] - mx);
+                    sum += e;
+                    const uint16_t* v = hv.data() + static_cast<size_t>(j) * kKVDim + g * kHeadDim;
+                    for (int i = 0; i < kHeadDim; ++i) o[i] += e * h_val(v[i]);
+                }
                 for (int i = 0; i < kHeadDim; ++i) {
-                    double o = 0.0;
-                    for (int j = 0; j < len; ++j)
-                        o += sc[static_cast<size_t>(j)] * h_val(hv[static_cast<size_t>(j) * kKVDim + g * kHeadDim + i]);
-                    o /= sum;
+                    const double ref = o[i] / sum;
                     const double gv = got[static_cast<size_t>(r) * kQDim + h * kHeadDim + i];
-                    if (!std::isfinite(gv)) nan = true;
-                    const double err = std::fabs(gv - o);
-                    max_err = std::max(max_err, err);
-                    worst = std::max(worst, err / (kAtol + kRtol * std::fabs(o)));
+                    if (!std::isfinite(gv)) bad = true;
+                    const double err = std::fabs(gv - ref);
+                    m = std::max(m, err);
+                    w = std::max(w, err / (kAtol + kRtol * std::fabs(ref)));
                 }
             }
-        }
+            std::lock_guard lk(mu);
+            worst = std::max(worst, w), max_err = std::max(max_err, m), nan |= bad;
+        };
+        std::vector<std::thread> pool;
+        for (unsigned t = 0; t < std::max(1u, std::thread::hardware_concurrency()); ++t) pool.emplace_back(work);
+        for (auto& t : pool) t.join();
         const bool ok = !nan && worst <= 1.0 && codes_ok;
         failed += ok ? 0 : 1;
         std::printf("%s  %s pos %5d rows %d q~N(0,%2.0f): max |err| %.2e, worst %.2f of the bound%s%s\n", ok ? "PASS" : "FAIL",

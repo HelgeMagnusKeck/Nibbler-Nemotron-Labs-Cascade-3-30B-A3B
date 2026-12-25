@@ -2,7 +2,7 @@
 // automaton, no precomputed masks, no trie), with stacks of (expression, progress) items, character classes matched
 // by code point with its own UTF-8 prefix rules and state loops read from their rules as written, the rounds counted
 // on the stack. Correctness first; stacks are numbered and each (stack, byte) step is remembered, so that a mask over
-// all 248,320 ids costs tens of milliseconds.
+// all 131,072 ids costs tens of milliseconds.
 #pragma once
 
 #include <algorithm>

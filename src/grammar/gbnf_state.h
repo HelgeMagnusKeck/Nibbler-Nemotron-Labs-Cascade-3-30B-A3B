@@ -17,7 +17,7 @@ public:
     Machine m;
     Masks masks;
     const text::Tokenizer* tok = nullptr;
-    int32_t base_tokens = 0, vocab = 0;
+    int32_t first_byte = 0, vocab = 0;   // ids below first_byte are added tokens (token terminals)
 
     std::unique_ptr<State> start() const override;
     size_t bytes() const { return sizeof(*this) + m.bytes() + masks.bytes(); }

@@ -25,10 +25,13 @@ By hand
 
      The server answers on http://127.0.0.1:8086 with the OpenAI and Anthropic APIs. Loading takes about 10 seconds
      from a fast disk. Ctrl+C stops it.
-  --ctx N sets the context in tokens, up to 262144 (the default). It answers one request at a time.
+  --ctx N sets the context in tokens, up to 262144 (the default).
+  --slots N answers up to N requests at the same time, 8 at most (default 1: the others wait). Each more takes about
+  0.8 GB of GPU memory at the default context.
+  --drafter-dir <folder> uses a small second model that drafts new text: new code is written about 14 % faster. It is
+  latencylabs/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2 from Hugging Face (0.8 GB), not part of this package either.
   --host 0.0.0.0 opens the server to your network: use it together with --api-key.
-  bin\nibbler.exe --help lists every option. Most of those not named here belong to Nibbler's Qwen engine and do
-  nothing in this server. It reads text only: pictures and structured output are not served.
+  bin\nibbler.exe --help lists every option. The server reads text only: requests with pictures get an error.
 
 Remove it
   Stop the server and delete the folder.

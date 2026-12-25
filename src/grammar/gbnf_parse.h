@@ -40,7 +40,7 @@ struct Ast {
 
 // The ids a token terminal <[ID]> may name: the special tokens.
 struct ParseLimits {
-    int32_t special_lo = 248044, special_hi = 248320;
+    int32_t special_lo = 0, special_hi = 1000;
 };
 
 // False and `err` ("line L, column C: ...") on a syntax error, an undefined or twice-defined rule, no rule "root", or

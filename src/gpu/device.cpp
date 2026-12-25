@@ -88,7 +88,13 @@ Held held() {
 namespace {
 
 #ifdef _WIN32
+#ifdef NIBBLER_N1X
 constexpr const char* kNotN1X = "this build runs only on the NVIDIA N1X (compute capability 12.1)";
+constexpr const char *kDriverMin = " 616.41 or later", *kDriverTo = " to 616.41 or later";   // the first for the N1X
+#else   // the Cascade fork's other machine: of this file only the driver check runs there (Engine::plan)
+constexpr const char* kNotN1X = "this build runs only on the RTX 4070 Laptop GPU (compute capability 8.9)";
+constexpr const char *kDriverMin = "", *kDriverTo = "";
+#endif
 
 std::unexpected<Error> no_gpu() { return fail("no NVIDIA GPU was found: {}", kNotN1X); }
 #else
@@ -110,9 +116,9 @@ std::unexpected<Error> no_gpu() {
 #ifdef _WIN32
 std::unexpected<Error> too_old(int driver, int runtime) {
     return fail("the NVIDIA driver is too old: it supports CUDA {}.{}, this build needs CUDA {}.{}. Update the NVIDIA "
-                "driver to 616.41 or later (one for CUDA {}.{}: NVIDIA app > Drivers), then start again",
-                driver / 1000, driver % 1000 / 10, runtime / 1000, runtime % 1000 / 10, runtime / 1000,
-                runtime % 1000 / 10);
+                "driver{} (one for CUDA {}.{}: NVIDIA app > Drivers), then start again",
+                driver / 1000, driver % 1000 / 10, runtime / 1000, runtime % 1000 / 10, kDriverTo,
+                runtime / 1000, runtime % 1000 / 10);
 }
 #else
 // On Linux the release is built with CUDA 13.0, which DGX OS 7's stock driver 580 runs (issue #5: 0.4.5, built with
@@ -134,7 +140,7 @@ Result<DriverVersions> check_driver() {
     FP4_CUDA(cudaRuntimeGetVersion(&v.runtime));
 #ifdef _WIN32
     if (v.driver == 0)
-        return fail("no NVIDIA driver was found: install the NVIDIA driver 616.41 or later; {}", kNotN1X);
+        return fail("no NVIDIA driver was found: install the NVIDIA driver{}; {}", kDriverMin, kNotN1X);
 #else
     if (v.driver == 0)
         return fail("no NVIDIA driver was found: install an NVIDIA driver for CUDA {}.{} or newer (DGX OS 7's "

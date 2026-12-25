@@ -176,7 +176,12 @@ Result<uint64_t> adapter_dedicated_used() {
 Result<SystemMemory> system_memory() {
     SystemMemory m;
     DXGI_ADAPTER_DESC1 desc{};
-    if (!find_adapter(desc)) return fail("no NVIDIA GPU was found (DXGI lists none): this build runs only on the NVIDIA N1X");
+    if (!find_adapter(desc)) return fail("no NVIDIA GPU was found (DXGI lists none): this build runs only on "
+#ifdef NIBBLER_N1X
+                                            "the NVIDIA N1X");
+#else   // the Cascade fork's other machine
+                                            "the RTX 4070 Laptop GPU");
+#endif
     m.share = desc.DedicatedVideoMemory;
     m.shared_segment = desc.SharedSystemMemory;
     const uint32_t luid_low = desc.AdapterLuid.LowPart;

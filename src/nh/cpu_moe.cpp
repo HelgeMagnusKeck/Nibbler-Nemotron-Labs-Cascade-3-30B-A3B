@@ -665,12 +665,12 @@ CpuMoe::CpuMoe(const CpuExperts* experts, MoeJob* job, MoeDone* done, CpuMoeOpti
                 idle.reset();
             }
         });
-    // the leader: watches the GPU's job word, serves, answers
-    im->th.emplace_back([this, im, c = use[0]] {
+    // the leader: watches the GPU's job word, serves, answers. The words it has seen are read here, not in the thread:
+    // on a machine full of other work the thread can start after the first job was posted, took that job for an old
+    // one, and the GPU waited for ever (nh_cores_tests, 2026-12-25).
+    im->th.emplace_back([this, im, c = use[0], last = uint32_t{job->seq}, last_hint = hint ? uint32_t{hint->seq} : 0u]() mutable {
         pin(c);
         tl_slot = 0;
-        uint32_t last = im->job->seq;
-        uint32_t last_hint = im->hint ? im->hint->seq : 0;
         Impl::Idle idle;
         while (!im->quit.load(std::memory_order_relaxed)) {
             const uint32_t s = im->job->seq;

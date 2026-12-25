@@ -19,11 +19,13 @@ model in 10 seconds. It speaks the OpenAI and Anthropic APIs that coding agents 
 
 The HTTP server, the chat APIs and the JSON and network code are Nibbler's. The engine (`src/nh`), the tokenizer,
 the chat format and every kernel are new. They are written for this one laptop: CUDA `sm_89` and AVX-VNNI, with no
-fallbacks. There is no installer or release package yet: you build it from source ([Building and running](#building-and-running)).
+fallbacks. For this laptop you build it from source ([Building and running](#building-and-running)).
 
 The same source also builds for the **RTX Spark N1X** (Windows on Arm). There the whole model fits on the GPU, so the
-cores and PCIe have no part in it: new code at about 125 tokens a second, rewrites and edits at about 240, prompts
-read at 8,000 to 12,300 ([BENCHMARKS.md](BENCHMARKS.md#on-the-rtx-spark-n1x)).
+cores and PCIe have no part in it: new code at about 143 tokens a second (163 with the optional draft model), rewrites
+and edits at about 850, prompts read at 12,300 to 16,700 ([BENCHMARKS.md](BENCHMARKS.md#on-the-rtx-spark-n1x)). For it
+there is a ready-made package in the [releases](https://github.com/HelgeMagnusKeck/Nibbler-Nemotron-Labs-Cascade-3-30B-A3B/releases),
+which the [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App) installs together with the model.
 
 <p align="center">
   <img src="docs/readme/stats.svg" alt="Nibbler-Cascade: Cascade-3 30B-A3B, NVIDIA's Nemotron-Labs MoE model; RTX 4070 8 GB laptop GPU (Ada, sm_89); i7-13800H, 6 P-cores + 8 E-cores, AVX-VNNI; 64 GB DDR5-5200 system memory. Speeds: 180 tok/s rewriting or editing a file; 101 tok/s writing new code; 113 tok/s thinking, then code; 6,901 tok/s reading an 8K prompt; 3.4 s reading five agent turns; 0.15 s to the first token. The checkpoint: nvidia/Nemotron-Labs-Cascade-3-30B-A3B, Xylolabs' NVFP4 build (ModelOpt): routed experts in NVFP4, the rest BF16; 31.6 B parameters, 20.9 GB checkpoint" width="100%">
@@ -57,12 +59,15 @@ read at 8,000 to 12,300 ([BENCHMARKS.md](BENCHMARKS.md#on-the-rtx-spark-n1x)).
 - **The APIs agents use:** OpenAI Chat Completions, Completions and Responses, Anthropic Messages, and the llama.cpp
   server's helper routes ([API compatibility](#api-compatibility)).
 - **Tool calls,** forced ones too, in Cascade-3's own call format.
+- **Structured output:** a JSON schema (`response_format`, `text.format`, `output_config.format`) or a strict tool holds
+  the answer to its form while it is written, together with the drafts.
 - **Thinking on or off** (`chat_template_kwargs.enable_thinking`, `reasoning_effort`), and thinking budgets (the
   server closes a thinking that reaches its budget; how well Cascade-3 answers after that is not measured yet).
 - **Conversation cache:** an agent sends its whole conversation with every request, and the engine reads only the
-  new tokens. It resumes from the live sequence or from one of 6 saved model states.
-- **64K tokens of context** by default, up to 256K (`--ctx`). The 8-bit cache takes about 3 KB of GPU memory per
-  token of context, and that memory comes out of the room for experts.
+  new tokens. It resumes from the live sequence or from one of 6 saved model states (`--snapshots`). The same request
+  again starts writing at once. `--host-cache-gib` keeps the conversations that other ones push out of the GPU.
+- **64K tokens of context** by default, up to 256K (`--ctx`; on the N1X 256K is the default). The 8-bit cache takes
+  about 3 KB of GPU memory per token of context, and on the laptop that memory comes out of the room for experts.
 
 **Seeing what it does**
 
@@ -72,10 +77,9 @@ read at 8,000 to 12,300 ([BENCHMARKS.md](BENCHMARKS.md#on-the-rtx-spark-n1x)).
 
 **What it does not do**
 
-- **One request at a time.** Further requests wait in a queue, because the cores and the PCIe link serve one
-  sequence.
-- **No images,** no structured output (`response_format` with a JSON schema is refused, and `strict` on tools is
-  ignored), no embeddings ([API compatibility](#api-compatibility)).
+- **Several requests at once on the laptop.** Further requests wait in a queue, because the cores and the PCIe link
+  serve one sequence. The N1X writes up to 8 together with `--slots N`.
+- **No images** and no embeddings ([API compatibility](#api-compatibility)).
 
 ## The machine
 
@@ -260,6 +264,11 @@ reads are bit-identical.
 
 ## Building and running
 
+**On an RTX Spark N1X you need not build it.** The [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App) (0.3.13 or
+newer) sets up the server and the model: choose *Nemotron Cascade-3* in its setup. By hand, unpack
+`Nibbler-Cascade-<version>-win-arm64.zip` from the releases and follow its `INSTALL.txt`. The RTX 4070 laptop has no package
+yet.
+
 ```powershell
 # the server alone: binaries in build\srv\bin
 .\build.cmd srv 'src/json+src/net+src/text+src/chat+src/media+src/grammar+src/server+src/model+src/nh/gemm+src/nh/fattn+src/nh/sample+src/nh+src/nh/engine' nibbler
@@ -274,7 +283,7 @@ build\srv\bin\nibbler.exe --model-dir $env:USERPROFILE\models\cascade3-nvfp4
 `build.cmd` builds for the machine it runs on: an x64 Windows gets the RTX 4070 laptop's build (`sm_89`, AVX2), an
 Arm64 Windows the build for the **RTX Spark N1X** (`sm_121a`). On the N1X every routed expert is on the GPU: no
 expert runs on the CPU cores and none is streamed, so the options about them do nothing there. With the default 256K
-context it takes about 19.5 GB of the GPU's memory share, and it starts in about 9 s.
+context it takes about 20 GB of the GPU's memory share, and it starts in about 8 s.
 
 Then point the agent at `http://127.0.0.1:8086/v1` with the model id `nemotron-cascade-3-30b-a3b-nibbler`.
 
@@ -283,14 +292,28 @@ Then point the agent at `http://127.0.0.1:8086/v1` with the model id `nemotron-c
 | `--model-dir <folder>` | | the checkpoint's folder (or `--models <folder>`, a folder that holds `cascade3-nvfp4\`) |
 | `--port N`, `--host <address>` | 8086, 127.0.0.1 | where it listens; `--host 0.0.0.0` for the LAN, together with `--api-key` |
 | `--api-key <key>` | none | requests must send it as a Bearer token |
-| `--ctx N` | 65536 (N1X: 262144) | context in tokens, up to 262,144; each token takes about 3 KB of GPU memory from the experts |
-| `--prompt-chunk N` | 16384 | the largest prompt chunk; 8192 leaves ~140 MB more for experts and reads long prompts slower |
-| `--adapt-spares N`, `--no-adapt` | 4 | spare GPU blocks for the adaptive hot set; 0 keeps the calibration set |
-| `--warm-hold S` | 30 (N1X: 0) | seconds the GPU is kept at full clocks after each request; 0 off |
 | `--alias <id>` | `nemotron-cascade-3-30b-a3b-nibbler` | the model id the server answers to |
+| `--plan` | | prints as one line of JSON what a start with the other options takes on this PC and whether it fits, and ends; it loads nothing |
+| **Memory** | | |
+| `--ctx N` | 65536 (N1X: 262144) | context in tokens, up to 262,144; each token takes about 3 KB of GPU memory, on the laptop from the experts |
+| `--slots N` | 1 | N1X only: requests written at the same time, up to 8. Each has a cache of `--ctx` tokens of its own (0.8 GB at 262,144). In total 2 / 4 / 8 at once write 1.4 / 1.8 / 2.2 times what one does |
+| `--kv8`, `--no-kv8` | on | the conversation cache as 8-bit codes, half the memory of 16-bit |
+| `--snapshots N` | 6, two more for each further slot | saved model states, 50 MB of system memory each, from which a later turn goes on; 0 to 256 |
+| `--snap-stride N` | 0 | a saved state every N tokens of a long read too; 0 none |
+| `--host-cache-gib N` | 0 | GiB of system memory for conversations that another one pushes out of the GPU's cache: their next turn copies them back instead of reading them again. 1 GiB holds 338K tokens |
+| **Performance** | | |
+| `--copy`, `--no-copy` | on | drafts from the prompt and the text so far; the same tokens |
+| `--copy-wide N` | 64 | N1X only: the most tokens one step checks when the answer repeats earlier text; 0: up to 8 |
+| `--drafter-dir <folder>` | none | a small second model that drafts new text, the same tokens ([latencylabs' DFlash 2 draft model](https://huggingface.co/latencylabs/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2)); takes 0.3 GB of GPU memory, 0.05 more for each further slot, and 0.13 GB of system memory. On the N1X new code is written 14 % and thinking plus code 20 % faster, prose as before; with 4 or more requests at once only thinking gains. Not for the laptop: there rewrites and edits get 16-18 % slower. With 4 or more requests at once a reply can part from the one written alone at a near tie; `--copy-wide 0` rules that out |
+| `--prompt-4bit`, `--no-prompt-4bit` | off | N1X only: prompts read 11-18 % faster with 4-bit inputs in the expert layers, slightly less exact |
+| `--prompt-chunk N` | 16384 | the largest prompt chunk; 8192 leaves ~140 MB more for experts and reads long prompts slower |
+| `--warm-hold S` | 30 (N1X: 0) | seconds the GPU is kept at full clocks after each request; 0 off |
+| `--adapt-spares N`, `--no-adapt` | 4 | laptop only: spare GPU blocks for the adaptive hot set; 0 keeps the calibration set |
+| `--lend`, `--no-lend` | on | laptop only: the lent tier |
 
-Most other options in `nibbler.exe --help` belong to Nibbler's Qwen4 engine and do nothing here. `--no-kv8` is
-one of them. The engine's switches for A/B runs are environment variables read at start:
+`nibbler.exe --help` lists the options that act on the machine it was built for, a few for replies and tests among them.
+The other Nibbler servers' options are taken with a note and do nothing, so one start script fits all of them. For A/B
+runs the engine also reads environment variables at start:
 `NIBBLER_NO_KV8`, `NIBBLER_NO_SPEC` (no drafts), `NIBBLER_NO_ADAPT`, `NIBBLER_NO_LEND` (no lent tier),
 `NIBBLER_STREAM_FRAC=<f>` (a fixed split of
 the cold experts between PCIe and the cores), `NIBBLER_NO_PROMPT_F8`, `NIBBLER_NO_PROMPT_PV16`,
@@ -299,7 +322,8 @@ the cold experts between PCIe and the cores), `NIBBLER_NO_PROMPT_F8`, `NIBBLER_N
 **For development,** every program that opens a CUDA context runs through `pwsh -File tools\gpu.ps1 [-TimeoutSec s]
 <exe> [args]`, which allows one at a time and enforces a time limit. `nh-run` (in `build\main\bin`) loads the model,
 reads a prompt given as token ids, decodes and prints the speeds. The tests print what they checked and exit 0 or 1:
-`chat_tests`, `text_tests`, `nh_gemm_tests`, `fattn_tests`, `attn_dec_tests`, `nh_ssd_tests`, `nh_spec_tests`,
+`server_tests`, `chat_tests`, `text_tests`, `gbnf_tests`, `schema_tests`, `toolgrammar_tests`, `grammar_cross_tests`,
+`nh_rules_tests`, `nh_gemm_tests`, `fattn_tests`, `attn_dec_tests`, `nh_ssd_tests`, `nh_spec_tests`,
 `nh_sample_tests`. Nibbler's `tools\start-nibbler.ps1` and its installer are still the Qwen4 ones and do not start
 this fork.
 
@@ -307,10 +331,10 @@ this fork.
 
 | API | Routes | What works |
 | --- | --- | --- |
-| OpenAI Chat Completions | `/v1/chat/completions` | streaming, `tools` and `tool_choice`, `reasoning_effort`, stop strings, `logprobs` / `top_logprobs`, `seed`, `temperature` / `top_p` / `top_k` / `min_p` and the penalties, `prediction`, usage in the stream |
-| OpenAI Completions | `/v1/completions` | raw prompts, streaming |
-| OpenAI Responses | `/v1/responses` | stateless: input items, function and custom tools, `reasoning.effort`; no `previous_response_id` |
-| Anthropic Messages | `/v1/messages`, `/v1/messages/count_tokens` | text, thinking, `tool_use` and `tool_result` blocks, `tool_choice`, `thinking` with `budget_tokens`, `stop_sequences`, typed stream events |
+| OpenAI Chat Completions | `/v1/chat/completions` | streaming, `tools` and `tool_choice`, `reasoning_effort`, stop strings, `response_format` and strict tools, `logprobs` / `top_logprobs`, `seed`, `temperature` / `top_p` / `top_k` / `min_p` and the penalties, `prediction`, usage in the stream |
+| OpenAI Completions | `/v1/completions` | raw prompts, streaming, `response_format` |
+| OpenAI Responses | `/v1/responses` | stateless: input items, function and custom tools, `text.format`, `reasoning.effort`; no `previous_response_id` |
+| Anthropic Messages | `/v1/messages`, `/v1/messages/count_tokens` | text, thinking, `tool_use` and `tool_result` blocks, `tool_choice`, `output_config.format`, `thinking` with `budget_tokens`, `stop_sequences`, typed stream events |
 | llama.cpp server style | `/tokenize`, `/detokenize`, `/apply-template`, `/props`, `/slots`, `/health` | as llama-server answers them |
 | Models and metrics | `/v1/models`, `/metrics` (JSON) | |
 
@@ -319,9 +343,6 @@ keeps nothing of it, which is how the benchmarks read cold.
 
 **Not supported here:**
 
-- **Structured output.** Nibbler's grammar engine (`src/grammar`) is written for Qwen4's vocabulary. A JSON
-  `response_format` (or `text.format`, `output_config.format`) gets a 400 error, `{"type": "text"}` is accepted, and
-  `"strict": true` on a tool is ignored.
 - **Images and video.** Cascade-3 reads text only; such requests get a 400 error.
 - `logit_bias`, embeddings, audio and image generation get a clear error, not a wrong answer.
 
@@ -333,7 +354,8 @@ src/nh/         the Cascade-3 engine: model.cpp (load, decode graph, verify, ada
                 GPU's clocks), kv8.cuh, quant (NVFP4 / R8), run.cpp (nh-run); gemm/, fattn/, sample/ (kernels),
                 engine/ (the server's Engine)
 src/<part>/     Nibbler's server parts: server, chat (Cascade-3's chat format and call parser), text (its
-                tokenizer), json, net, model (model paths), grammar and media (linked, unused by this model)
+                tokenizer), json, net, model (model paths), grammar (structured output), media (linked, unused
+                by this model)
 tests/<part>/   test programs: each prints what it checked and exits 0 or 1, in about a minute
 lab/hw/         the laptop's numbers: one question, one program, one number (memory, PCIe, int8 on the cores,
                 the GPU's clocks, kernel variants)

@@ -68,9 +68,9 @@ struct KvLayer {
 // Attention, one token: append k, v (from qkv [4608] = q | k | v) at *pos to the cache, then attend over positions
 // 0..*pos. part: scratch [kMaxRows][2][max_splits][16][130]. out [4096].
 // rows > 1 (a verify step): rows at positions *pos .. *pos + rows - 1, qkv [rows][kQKV], out [rows][kQDim]; each row
-// sees the cache up to its own position.
+// sees the cache up to its own position. pdl: the launches as programmatic dependent ones (pdl.cuh; kv8 only).
 void attn_step(const float* qkv, const KvLayer& kv, const int* pos, int max_ctx, float* part, float* out,
-               cudaStream_t s, int rows = 1);
+               cudaStream_t s, int rows = 1, bool pdl = false);
 int attn_max_splits(int max_ctx);
 
 // MoE routing of one token row: logits [128] (router product, fp32), sigmoid, top 6 by sigmoid + bias, weights

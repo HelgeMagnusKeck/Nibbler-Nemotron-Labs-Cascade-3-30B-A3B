@@ -16,10 +16,11 @@ namespace fp4::model {
 inline constexpr bool kDevFolders = true;
 #ifdef NIBBLER_N1X   // the Cascade fork's checkpoint, on the N1X and on the RTX 4070 laptop
 inline constexpr const char* kDevModelDir = "D:/Models/Xylolabs-Nemotron-Labs-Cascade-3-30B-A3B-NVFP4";
+inline constexpr const char* kDevDrafterDir = "D:/Models/latencylabs-Nemotron-Labs-Cascade-3-30B-A3B-DFlash2";
 #else
 inline constexpr const char* kDevModelDir = "%USERPROFILE%/models/cascade3-nvfp4";
+inline constexpr const char* kDevDrafterDir = "%USERPROFILE%/models/latencylabs-Nemotron-Labs-Cascade-3-30B-A3B-DFlash2";
 #endif
-inline constexpr const char* kDevDrafterDir = "<models>/RadixArk-Qwen4-35B-A3B-Dflash2";
 inline constexpr const char* kDevW4File = "<models>/w4-own-20261209-full/dense-nvfp4.safetensors";
 #else
 inline constexpr bool kDevFolders = false;
@@ -41,7 +42,12 @@ inline std::string dev_model_dir() {
     const char* dir = kDevFolders ? std::getenv("NIBBLER_MODEL_DIR") : nullptr;
     return dir != nullptr && *dir != '\0' ? std::string(dir) : dev_path("cascade3-nvfp4", kDevModelDir);
 }
-inline std::string dev_drafter_dir() { return dev_path("dflash2", kDevDrafterDir); }
+// NIBBLER_DRAFTER_DIR: the DFlash 2 drafter's folder alone.
+inline std::string dev_drafter_dir() {
+    const char* dir = kDevFolders ? std::getenv("NIBBLER_DRAFTER_DIR") : nullptr;
+    return dir != nullptr && *dir != '\0' ? std::string(dir)
+                                          : dev_path("latencylabs-Nemotron-Labs-Cascade-3-30B-A3B-DFlash2", kDevDrafterDir);
+}
 inline std::string dev_w4_file() { return dev_path("w4/dense-nvfp4.safetensors", kDevW4File); }
 inline bool dev_from_env() { return dev_model_dir() != kDevModelDir; }
 

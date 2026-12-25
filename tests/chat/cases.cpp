@@ -35,7 +35,13 @@ void test_cases(const text::Tokenizer& tok, const std::string& repo) {
     o.cache_min_bytes = 16;   // most texts go through the cache
     Encoder normal(tok, o);
     const TokenId im_start = tok.special_id("<|im_start|>"), tool_response = tok.special_id("<tool_response>");
-    int valid = 0, valid_ok = 0, invalid = 0, invalid_ok = 0, orders = 0;
+    int valid = 0, valid_ok = 0, invalid = 0, invalid_ok = 0, orders = 0, calls_seen = 0, calls_as_forced = 0;
+    // What the server writes for a forced call, against the reference: wherever a turn goes from </think> straight to a
+    // call, the reference's ids must go on with exactly these, or the next turn would leave the cached ids there.
+    std::vector<TokenId> forced, bare;
+    tok.encode_with_special(Encoder::forced_opening({}), forced);
+    tok.encode_with_special("<tool_call>\n<function", bare);   // the call itself, whatever stands before it
+    const TokenId think_close = tok.special_id("</think>");
     size_t tokens = 0, segments = 0, turns_total = 0;
     Prompt p, again;
     std::vector<TokenId> ids;
@@ -115,13 +121,35 @@ void test_cases(const text::Tokenizer& tok, const std::string& repo) {
         same = same && expect(ok2 && again.ids == p.ids && again.text == p.text && (again.cached_bytes > 0 || !cacheable),
                               "%.*s: second encode differs", nl, name.data());
         orders += c.find("tool_results") != nullptr;
+        const auto at_is = [&](size_t at, const std::vector<TokenId>& v) {
+            for (size_t i = 0; i < v.size(); ++i)
+                if (at + i >= want.size() || want[at + i].as_int64() != v[i]) return false;
+            return true;
+        };
+        for (size_t i = 0; i + 1 < want.size(); ++i) {
+            if (want[i].as_int64() != think_close || !(at_is(i + 1, bare) || at_is(i + 2, bare))) continue;
+            ++calls_seen;
+            bool good = at_is(i + 1, forced);
+            // the named form: up to the newline after the name, as text
+            ids.clear();
+            for (size_t j = i + 1; j < want.size() && j < i + 200; ++j) ids.push_back(static_cast<TokenId>(want[j].as_int64()));
+            std::string text;
+            tok.decode(ids, text);
+            const size_t eq = text.find('='), gt = text.find('>', eq);
+            good = good && gt != std::string::npos &&
+                   text.starts_with(Encoder::forced_opening(std::string_view(text).substr(eq + 1, gt - eq - 1)));
+            calls_as_forced += good;
+            expect(good, "%.*s: a call after </think> is not the forced opening: %s", nl, name.data(), text.substr(0, 60).c_str());
+        }
         valid_ok += same;
     }
+    expect(calls_seen > 100, "calls right after </think> in the reference: %d", calls_seen);
     const CacheStats cs = normal.cache_stats();
     std::printf("cases: %d/%d requests give the reference's prompt exactly (%zu tokens; %d tool-order cases), "
-                "segments (%zu) and turns (%zu) consistent; %d/%d invalid ones refused; cache %llu hits, %llu misses; "
+                "segments (%zu) and turns (%zu) consistent; %d/%d calls right after </think> open as a forced one; "
+                "%d/%d invalid ones refused; cache %llu hits, %llu misses; "
                 "%.2f s\n",
-                valid_ok, valid, tokens, orders, segments, turns_total, invalid_ok, invalid,
+                valid_ok, valid, tokens, orders, segments, turns_total, calls_as_forced, calls_seen, invalid_ok, invalid,
                 static_cast<unsigned long long>(cs.hits), static_cast<unsigned long long>(cs.misses), now_s() - t0);
 
     // One encoder shared by 8 threads, with a cache so small that it evicts all the time: every prompt must still

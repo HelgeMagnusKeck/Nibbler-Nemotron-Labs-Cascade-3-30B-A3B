@@ -11,11 +11,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <stdexcept>
 #include <thread>
 
 #include "src/chat/chat.h"
+#include "src/net/http.h"
+#include "src/server/vision.h"
 #include "tests/server/check.h"
 
 namespace fp4::server::test {
@@ -35,6 +39,28 @@ double median(std::vector<double> v) {
     if (v.empty()) return 0;
     std::sort(v.begin(), v.end());
     return v[v.size() / 2];
+}
+
+// /metrics once it has recorded n requests: a request is recorded just after its answer goes out, and a test's next
+// request comes on a new connection, which can overtake that (waits up to 2 s).
+std::string metrics_with(Rig& rig, int64_t n) {
+    std::string body;
+    for (const double t0 = now_ms(); now_ms() - t0 < 2000;) {
+        body = rig.get("/metrics").body;
+        if (J(body)["totals"]["requests"].as_int64() >= n) break;
+    }
+    return body;
+}
+
+// The counts of GET /v1/status (-1: not read).
+struct StatusCounts {
+    int64_t running = -1, queued = -1, requests = -1, in_flight = -1;
+};
+
+StatusCounts status_counts(Rig& rig) {
+    J st(rig.get("/v1/status").body);
+    return {st["concurrency"]["running"].as_int64(), st["concurrency"]["queued"].as_int64(),
+            st["activity"]["requests"].as_int64(), st["activity"]["in_flight"].as_int64()};
 }
 
 struct SectionClock {
@@ -58,6 +84,7 @@ void test_routes(const text::Tokenizer& tok, const std::string& repo) {
     fo.decode_tok_s = 50000;
     ServerConfig cfg;
     cfg.model_path = "C:/models/x";
+    cfg.checkpoint = "x";
     Rig rig(tok, fo, cfg);
 
     HttpResult r = rig.get("/health");
@@ -135,34 +162,238 @@ void test_routes(const text::Tokenizer& tok, const std::string& repo) {
                  "Authorization: Bearer none\r\n");
     expect(r.status == 200, "chat with Authorization and no key: %d", r.status);
 
-    // apply-template, tokenize, detokenize against Basalt's prompt of agent/01.
+    // apply-template against the checkpoint's own chat_template.jinja (tests/chat/cases.json, made by gen_cases.py),
+    // then tokenize and detokenize.
     J g;
-    if (expect(g.load(repo + "/tests/golden/basalt/agent/01_off_call.json"), "read agent/01")) {
-        std::string body;
-        json::dump(g["request"]["body"], body);
-        r = rig.post("/apply-template", body);
-        J t(r.body);
-        expect(r.status == 200 && t["prompt"].as_string() == g["prompt"]["text"].as_string() &&
-                   t["token_count"].as_int64() == g["prompt"]["token_count"].as_int64(),
-               "apply-template: %d, %zu tokens", r.status, static_cast<size_t>(t["token_count"].as_int64()));
+    if (expect(g.load(repo + "/tests/chat/cases.json"), "read tests/chat/cases.json")) {
+        const json::Value* c = nullptr;
+        for (const json::Value& x : g.root().items())
+            if (x["name"].as_string() == "tools with a system message") c = &x;
+        if (expect(c != nullptr, "the case with tools")) {
+            std::string body;
+            json::dump((*c)["request"], body);
+            r = rig.post("/apply-template", body);
+            J t(r.body);
+            expect(r.status == 200 && t["prompt"].as_string() == (*c)["text"].as_string() &&
+                       t["token_count"].as_int64() == static_cast<int64_t>((*c)["ids"].size()),
+                   "apply-template: %d, %zu tokens (the template %zu)", r.status, static_cast<size_t>(t["token_count"].as_int64()),
+                   (*c)["ids"].size());
+        }
     }
     r = rig.post("/tokenize", "{\"content\": \"Say hi.<|im_end|>\"}");
     J tk(r.body);
-    expect(r.status == 200 && tk["tokens"].size() == 4 && tk["tokens"][3].as_int64() == 248046, "tokenize: %s", r.body.c_str());
+    expect(r.status == 200 && tk["tokens"].size() == 4 && tk["tokens"][3].as_int64() == 11, "tokenize: %s", r.body.c_str());
     r = rig.post("/tokenize", "{\"content\": \"Say hi.<|im_end|>\", \"parse_special\": false}");
     expect(r.status == 200 && J(r.body)["tokens"].size() > 4, "tokenize plain: %s", r.body.c_str());
-    r = rig.post("/detokenize", "{\"tokens\": [44240, 15131, 13]}");
-    expect(r.status == 200 && J(r.body)["content"].as_string() == "Say hi.", "detokenize: %s", r.body.c_str());
+    {
+        const std::string three = "[" + std::to_string(tk["tokens"][0].as_int64()) + ", " + std::to_string(tk["tokens"][1].as_int64()) +
+                                  ", " + std::to_string(tk["tokens"][2].as_int64()) + "]";
+        r = rig.post("/detokenize", "{\"tokens\": " + three + "}");
+        expect(r.status == 200 && J(r.body)["content"].as_string() == "Say hi.", "detokenize %s: %s", three.c_str(), r.body.c_str());
+    }
 
     // /metrics after two requests: totals and the finished lines llmtop reads.
-    r = rig.get("/metrics");
+    r.body = metrics_with(rig, 2);
     J m(r.body);
-    expect(r.status == 200 && m["totals"]["requests"].as_int64() == 2 && m["totals"]["since"].is_int64() &&
+    expect(m["totals"]["requests"].as_int64() == 2 && m["totals"]["since"].is_int64() &&
                m["totals"]["written"].as_int64() == 4 + 3 &&
                m["requests"].size() == 2 && m["requests"][0]["slot"].is_int64() && m["requests"][0]["time"].is_number() &&
                m["requests"][0]["duration_s"].is_number() && m["requests"][0]["output_tokens"].as_int64() == 3 &&
                m["requests"][0].find("decode_tok_s"),
            "metrics: %s", r.body.substr(0, 400).c_str());
+    // No rate for a one-token answer, which has no interval to measure one over (the Mistral fork's issue #8 showed
+    // 500,000 tok/s and more): /metrics decode_tok_s null (as Basalt), the answer's timings predicted_per_second and
+    // _per_token_ms 0, also in the timings of the streamed pieces; a longer answer keeps its rate
+    r = rig.post("/v1/chat/completions", chat_body("one fake:tokens=1", "\"reasoning_effort\": \"off\", \"max_tokens\": 1"));
+    {
+        J one(r.body);
+        J m1(metrics_with(rig, 3));
+        const json::Value& last = m1["requests"][0];
+        const json::Value& t = one["timings"];
+        expect(r.status == 200 && t["predicted_n"].as_int64() == 1 && t.find("predicted_per_second") &&
+                   t["predicted_per_second"].as_double() == 0 && t["predicted_per_token_ms"].as_double() == 0 &&
+                   m1["totals"]["requests"].as_int64() == 3 && last["output_tokens"].as_int64() == 1 &&
+                   last.find("decode_tok_s") && last["decode_tok_s"].is_null() && m1["requests"][1]["decode_tok_s"].as_double() > 0,
+               "one token: no rate: timings %s, metrics %s", dump(t).c_str(), dump(last).c_str());
+        r = rig.post("/v1/chat/completions", chat_body("one fake:tokens=1", "\"reasoning_effort\": \"off\", \"max_tokens\": 1, "
+                                                                            "\"stream\": true, \"timings_per_token\": true"));
+        int rates = 0, nonzero = 0;
+        for (size_t at = r.body.find("\"predicted_per_second\":"); at != std::string::npos;
+             at = r.body.find("\"predicted_per_second\":", at + 1)) {
+            ++rates;
+            nonzero += std::strtod(r.body.c_str() + at + 23, nullptr) != 0;
+        }
+        expect(r.status == 200 && rates >= 2 && nonzero == 0, "one token, streamed: %d rates in the pieces' timings, %d not 0",
+               rates, nonzero);
+    }
+
+    // GET /v1/status (Basalt's, for tools that wait until the server is idle): its shape, idle counts equal to
+    // /metrics' finished requests, a request refused before the engine not counted; /status is not it (Basalt's is
+    // another object)
+    {
+        const int64_t finished = J(metrics_with(rig, 4))["totals"]["requests"].as_int64();
+        r = rig.get("/v1/status");
+        J st(r.body);
+        const json::Value& c = st["concurrency"];
+        const json::Value& a = st["activity"];
+        const json::Value& d = st["dialects"];
+        expect(r.status == 200 && join(keys(st.root())) == "engine,model,checkpoint,concurrency,activity,context,dialects" &&
+                   join(keys(c)) == "running,queued,serving" && join(keys(a)) == "requests,in_flight" &&
+                   join(keys(st["context"])) == "native,max_positions" &&
+                   st["engine"].as_string() == std::string("nibbler ") + kVersion && st["model"].as_string() == cfg.model_id &&
+                   st["checkpoint"].as_string() == "x" &&
+                   c["running"].as_int64() == 0 && c["queued"].as_int64() == 0 && c["serving"].as_int64() == 8 &&
+                   finished == 4 && a["requests"].as_int64() == finished && a["in_flight"].as_int64() == 0 &&
+                   st["context"]["native"].as_int64() == 524288 && st["context"]["max_positions"].as_int64() == 524288 &&
+                   d.size() == 3 && d[0].as_string() == "/v1/chat/completions" && d[1].as_string() == "/v1/messages" &&
+                   d[2].as_string() == "/v1/responses",
+               "status idle (%lld finished): %s", static_cast<long long>(finished), st.text.c_str());
+        expect(rig.post("/v1/chat/completions", "{\"messages\": []}").status == 400 && status_counts(rig).requests == finished,
+               "status: a request refused before the engine is not counted");
+        expect(rig.get("/status").status == 404, "GET /status: not served (Basalt's /status is another object)");
+    }
+    // One slot. Two slow requests: one running, one queued, both counted, as /slots and /metrics' engine queue say;
+    // the count never goes down. Once a client has its answer its request is no longer running or queued (the
+    // server's count, not the engine's snapshot, which follows a round later).
+    {
+        FakeOptions one = fo;
+        one.slots = 1;
+        one.decode_tok_s = 200;   // 4 ids a round: 20 ms rounds, 100 tokens about half a second
+        // The prepared request below is held while it counts as prepared (ServerConfig::preparing), until the test
+        // has seen it: its 2 MB take about 25 ms to read and tokenize, less than one status read during a build.
+        std::atomic<bool> hold{false}, released{false};
+        ServerConfig qc;
+        qc.preparing = [&] {
+            if (!hold.exchange(false)) return;
+            for (const double t0 = now_ms(); !released && now_ms() - t0 < 10'000;) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        };
+        Rig q(tok, one, qc);
+        auto slow = [&] { q.post("/v1/completions", R"({"prompt": "slow fake:tokens=100", "max_tokens": 100})"); };
+        std::thread a(slow), b(slow);
+        StatusCounts busy;
+        int64_t busy_rows = -1, engine_queued = -1;
+        bool grows = true;
+        for (const double t0 = now_ms(); now_ms() - t0 < 5000;) {
+            const StatusCounts c = status_counts(q);
+            grows = grows && c.requests >= busy.requests;
+            busy = c;
+            if (c.running == 1 && c.queued == 1 && c.requests == 2) {   // both taken, not one still prepared
+                J sl(q.get("/slots").body);
+                busy_rows = 0;
+                for (const json::Value& row : sl.root().items()) busy_rows += row["is_processing"].as_bool();
+                engine_queued = J(q.get("/metrics").body)["engine"]["queued"].as_int64();
+                break;
+            }
+        }
+        a.join();
+        b.join();
+        const StatusCounts after = status_counts(q);
+        expect(busy.running == 1 && busy.queued == 1 && busy.in_flight == 2 && busy.requests == 2 && grows &&
+                   busy_rows == 1 && engine_queued == 1,
+               "status busy: running %lld, queued %lld, in_flight %lld, requests %lld (never less: %d); /slots busy %lld, "
+               "/metrics queued %lld",
+               static_cast<long long>(busy.running), static_cast<long long>(busy.queued),
+               static_cast<long long>(busy.in_flight), static_cast<long long>(busy.requests), grows,
+               static_cast<long long>(busy_rows), static_cast<long long>(engine_queued));
+        expect(after.running == 0 && after.queued == 0 && after.in_flight == 0 && after.requests == 2,
+               "status right after both answers: running %lld, queued %lld, in_flight %lld, requests %lld",
+               static_cast<long long>(after.running), static_cast<long long>(after.queued),
+               static_cast<long long>(after.in_flight), static_cast<long long>(after.requests));
+        const int64_t recorded = J(metrics_with(q, 2))["totals"]["requests"].as_int64();
+        expect(recorded == 2, "status: activity.requests 2 = /metrics totals.requests %lld", static_cast<long long>(recorded));
+        {   // The end is counted before the answer goes out: with the request's thread held for 300 ms right after it
+            // sent the answer (ServerConfig::answer_sent), the client holding the answer finds nothing in flight.
+            ServerConfig late;
+            late.answer_sent = [] { std::this_thread::sleep_for(std::chrono::milliseconds(300)); };
+            Rig lr(tok, fo, late);
+            const HttpResult ans = lr.post("/v1/chat/completions", chat_body("hi fake:tokens=3", "\"reasoning_effort\": \"off\""));
+            const double got_ms = ans.ms;
+            const StatusCounts held = status_counts(lr);
+            expect(ans.status == 200 && got_ms < 250 && held.in_flight == 0 && held.running == 0 && held.queued == 0 &&
+                       held.requests == 1,
+                   "status while the answered request's thread lingers (answer in %.0f ms): running %lld, queued %lld, "
+                   "in_flight %lld, requests %lld",
+                   got_ms, static_cast<long long>(held.running), static_cast<long long>(held.queued),
+                   static_cast<long long>(held.in_flight), static_cast<long long>(held.requests));
+        }
+
+        // A request still being prepared (2 MB of prompt tokenized, then refused: beyond the context) is queued, so
+        // the server is not idle, and it never counts in requests.
+        std::string words;
+        while (words.size() < (2u << 20)) words += " w" + std::to_string(words.size() % 10);
+        const std::string big = "{\"prompt\": \"" + words + "\", \"max_tokens\": 5}";
+        std::atomic<int> big_status{0};
+        std::atomic<bool> back{false};
+        hold = true;
+        std::thread prep([&] {
+            big_status = q.post("/v1/completions", big).status;
+            back = true;
+        });
+        StatusCounts seen;
+        for (const double t0 = now_ms(); !back && now_ms() - t0 < 10'000;) {
+            const StatusCounts c = status_counts(q);
+            if (c.queued == 1 && c.running == 0) {
+                seen = c;
+                break;
+            }
+        }
+        released = true;
+        prep.join();
+        const StatusCounts refused = status_counts(q);
+        expect(seen.queued == 1 && seen.in_flight == 1 && seen.requests == 2 && big_status == 400 && refused.queued == 0 &&
+                   refused.in_flight == 0 && refused.requests == 2,
+               "status while a request is prepared: queued %lld, in_flight %lld, requests %lld; after its refusal (%d): "
+               "queued %lld, requests %lld",
+               static_cast<long long>(seen.queued), static_cast<long long>(seen.in_flight),
+               static_cast<long long>(seen.requests), big_status.load(), static_cast<long long>(refused.queued),
+               static_cast<long long>(refused.requests));
+
+        // The live rate of a streamed answer counts the ids after the first batch (one 4-id round here) over the time
+        // since it: 0 while the first batch's pieces go out, then about the engine's 200 tok/s (the bound leaves room
+        // for a late first batch on a busy machine), never n / ms's 500,000
+        r = q.post("/v1/chat/completions", chat_body("twelve fake:tokens=12", "\"reasoning_effort\": \"off\", \"max_tokens\": 12, "
+                                                                               "\"stream\": true, \"timings_per_token\": true"));
+        std::vector<double> rates;
+        for (size_t at = r.body.find("\"predicted_per_second\":"); at != std::string::npos;
+             at = r.body.find("\"predicted_per_second\":", at + 1))
+            rates.push_back(std::strtod(r.body.c_str() + at + 23, nullptr));
+        bool sane = rates.size() >= 3;
+        for (double x : rates) sane = sane && x < 2000;
+        expect(r.status == 200 && sane && rates.front() == 0 && rates.back() > 50,
+               "live rate: %zu pieces, the first 0 (%.1f), all under 2000, the last (the final timings) %.1f", rates.size(),
+               rates.empty() ? -1.0 : rates.front(), rates.empty() ? -1.0 : rates.back());
+
+        // A streamed request whose client goes away: back to idle once the engine cancelled it.
+        Stream stream;
+        expect(stream.open(q.port, "POST", "/v1/chat/completions",
+                           chat_body("long fake:tokens=100000", "\"reasoning_effort\": \"off\", \"stream\": true")),
+               "status: open a stream");
+        while (stream.body().find("\"delta\": {\"content\": \"") == std::string::npos && stream.pump(2000)) {
+        }
+        const StatusCounts streaming = status_counts(q);
+        stream.close();
+        StatusCounts left = status_counts(q);
+        for (const double t0 = now_ms(); now_ms() - t0 < 2000 && (left.running != 0 || left.queued != 0);)
+            left = status_counts(q);
+        expect(streaming.running == 1 && streaming.in_flight == 1 && streaming.requests == 4 && left.running == 0 &&
+                   left.queued == 0 && left.in_flight == 0 && left.requests == 4,
+               "status around a client that left: running %lld, requests %lld while streaming; then running %lld, "
+               "queued %lld, requests %lld",
+               static_cast<long long>(streaming.running), static_cast<long long>(streaming.requests),
+               static_cast<long long>(left.running), static_cast<long long>(left.queued),
+               static_cast<long long>(left.requests));
+    }
+    // A picture is refused at once (the model reads text only): it never counts in requests.
+    {
+        Rig v(tok, fo);
+        const HttpResult pic = v.post("/v1/chat/completions",
+                                      R"({"max_tokens": 8, "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": )"
+                                      R"({"url": "http://127.0.0.1:9/slow.png"}}]}]})");
+        const StatusCounts after = status_counts(v);
+        expect(pic.status == 400 && after.running == 0 && after.queued == 0 && after.in_flight == 0 && after.requests == 0,
+               "status after a refused picture (HTTP %d): queued %lld, in_flight %lld, requests %lld", pic.status,
+               static_cast<long long>(after.queued), static_cast<long long>(after.in_flight), static_cast<long long>(after.requests));
+    }
 
     // With a key: every route but /health needs it.
     {
@@ -171,11 +402,14 @@ void test_routes(const text::Tokenizer& tok, const std::string& repo) {
         Rig keyed(tok, fo, kc);
         expect(keyed.get("/health").status == 200, "key: /health without key");
         expect(keyed.get("/slots").status == 401, "key: /slots without key");
+        expect(keyed.get("/v1/status").status == 401, "key: /v1/status without key");
+        const HttpResult ks = request(keyed.port, "GET", "/v1/status", {}, "Authorization: Bearer secret-key\r\n");
+        expect(ks.status == 200 && J(ks.body)["checkpoint"].is_null(), "key: /v1/status with it (no checkpoint name: null)");
         expect(request(keyed.port, "GET", "/slots", {}, "Authorization: Bearer secret-key\r\n").status == 200, "key: bearer");
         expect(request(keyed.port, "GET", "/slots", {}, "x-api-key: secret-key\r\n").status == 200, "key: x-api-key");
         expect(request(keyed.port, "GET", "/slots", {}, "Authorization: Bearer wrong\r\n").status == 401, "key: wrong key");
     }
-    clock.report("health, props, slots, models, metrics, 404/405/501, apply-template, tokenize, keys");
+    clock.report("health, props, slots, models, metrics, status, 404/405/501, apply-template, tokenize, keys");
 }
 
 void test_errors(const text::Tokenizer& tok) {
@@ -219,7 +453,7 @@ void test_errors(const text::Tokenizer& tok) {
         {"blank model", chat_body("hi", "\"model\": \" \""), 404, "model"},
         {"model not a string", chat_body("hi", "\"model\": 5"), 404, "model"},
         {"unknown role", "{\"messages\": [{\"role\": \"wizard\", \"content\": \"hi\"}]}", 400, "role"},
-        {"image part", "{\"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"image_url\", \"image_url\": {\"url\": \"data:,\"}}]}]}", 400, "images"},
+        {"image part", "{\"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"image_url\", \"image_url\": {\"url\": \"data:,\"}}]}]}", 400, "reads text only"},
         {"tool_choice required without tools", chat_body("hi", "\"tool_choice\": \"required\""), 400, ""},
         {"tool without a name", chat_body("hi", "\"tools\": [{\"type\": \"function\", \"function\": {\"description\": \"x\"}}]"), 400, ""},
         {"raw prompt list of two", "{\"prompt\": [\"a\", \"b\"]}", 400, "prompt", "/v1/completions"},
@@ -366,6 +600,23 @@ void test_stream(const text::Tokenizer& tok, const std::string& repo) {
                    fb["usage"]["prompt_tokens"].as_int64() == static_cast<int64_t>(prompt.size()),
                "forced call: %s", r.body.substr(0, 400).c_str());
     }
+    // A named call's start goes out with the engine's first ids, after the prompt's progress: the opening ends the
+    // prompt, and the parser reads it only then, so the call does not start before the prompt is read. The stream's
+    // head (the role) comes first.
+    {
+        r = rig.post("/v1/chat/completions",
+                     chat_body(words + " read it", tools + ", \"reasoning_effort\": \"off\", \"stream\": true, \"return_progress\": true, "
+                                                           "\"tool_choice\": {\"type\": \"function\", \"function\": {\"name\": \"read_file\"}}"));
+        s = read_chat_stream(r.body);
+        const auto call_at = std::find(s.kinds.begin(), s.kinds.end(), "call_start") - s.kinds.begin();
+        const auto progress_n = std::count(s.kinds.begin(), s.kinds.end(), "progress");
+        const auto last_progress = s.kinds.rend() - std::find(s.kinds.rbegin(), s.kinds.rend(), "progress") - 1;
+        expect(r.status == 200 && s.role_first && s.calls.size() == 1 && s.calls[0].name == "read_file" && s.finish == "tool_calls" &&
+                   progress_n >= 2 && call_at > last_progress,
+               "named call, streamed with progress: call_start at chunk %lld, %lld progress chunks, the last at %lld, finish %s",
+               static_cast<long long>(call_at), static_cast<long long>(progress_n), static_cast<long long>(last_progress),
+               s.finish.c_str());
+    }
 
     // The call guard (lever 46): the model writes <tool_call> and then the name without "\n<function=" (as Qwen4 does
     // on some prompts); the server cuts there, writes "\n<function" and the model (scripted) goes on in a second pass.
@@ -429,6 +680,29 @@ void test_stream(const text::Tokenizer& tok, const std::string& repo) {
     expect(r.status == 200 && r.body.find("\"text_completion.chunk\"") != std::string::npos &&
                r.body.find("\"logprobs\": {\"content\": [{\"token\"") != std::string::npos,
            "raw logprobs, streamed: %s", r.body.substr(0, 300).c_str());
+    // vLLM's forms, as RigMark's prefill lane sends them: /tokenize with "prompt", then the ids as the prompt of a raw
+    // completion (also as a list of one list); the usage counts exactly those ids. Ids outside the vocabulary: 400.
+    r = rig.post("/tokenize", "{\"prompt\": \"Say hi.<|im_end|>\", \"add_special_tokens\": false}");
+    expect(r.status == 200 && J(r.body)["tokens"].size() == 4 && J(r.body)["tokens"][3].as_int64() == 11,
+           "tokenize, vLLM's prompt: %s", r.body.c_str());
+    r = rig.post("/tokenize", "{\"content\": \"Count fake:tokens=3\"}");
+    {
+        J ti(r.body);
+        std::string list;
+        for (const json::Value& v : ti["tokens"].items()) list += (list.empty() ? "" : ", ") + std::to_string(v.as_int64());
+        const size_t n = ti["tokens"].size();
+        r = rig.post("/v1/completions", "{\"prompt\": [" + list + "], \"max_tokens\": 3, \"add_special_tokens\": false}");
+        J ci(r.body);
+        expect(r.status == 200 && n > 0 && ci["usage"]["prompt_tokens"].as_int64() == static_cast<int64_t>(n) &&
+                   ci["usage"]["completion_tokens"].as_int64() == 3,
+               "completion from token ids (%zu): %s", n, r.body.substr(0, 300).c_str());
+        r = rig.post("/v1/completions", "{\"prompt\": [[" + list + "]], \"max_tokens\": 3}");
+        expect(r.status == 200 && J(r.body)["usage"]["prompt_tokens"].as_int64() == static_cast<int64_t>(n),
+               "completion from a list of one id list: %s", r.body.substr(0, 300).c_str());
+    }
+    r = rig.post("/v1/completions", "{\"prompt\": [5, 999999999], \"max_tokens\": 3}");
+    expect(r.status == 400 && r.body.find("token ids") != std::string::npos, "completion from a bad id: %d %s", r.status,
+           r.body.c_str());
 
     // The engine fails in the middle: an error chunk and [DONE] in a stream, a 500 without.
     r = rig.post("/v1/chat/completions", chat_body("fail fake:fail=3 fake:tokens=50", "\"reasoning_effort\": \"off\", \"stream\": true"));
@@ -439,13 +713,20 @@ void test_stream(const text::Tokenizer& tok, const std::string& repo) {
     r = rig.post("/v1/chat/completions", chat_body("fail fake:fail=3 fake:tokens=50", "\"reasoning_effort\": \"off\""));
     expect(r.status == 500 && J(r.body)["error"]["type"].as_string() == "server_error", "error without stream: %d", r.status);
 
-    // Raw completions: Basalt's raw/10 replayed, plain and streamed.
+    // Raw completions: Basalt's raw/10 replayed in this model's ids (check.h Golden), plain and streamed: the answer's
+    // keys, text and finish reason as captured, the counts those of the ids sent and scripted.
     J g;
     if (expect(g.load(repo + "/tests/golden/basalt/raw/10_chat_format.json"), "read raw/10")) {
         std::vector<int32_t> prompt, reply;
-        for (const json::Value& v : g["prompt"]["token_ids"].items()) prompt.push_back(static_cast<int32_t>(v.as_int64()));
-        for (const json::Value& v : g["output"]["token_ids"].items()) reply.push_back(static_cast<int32_t>(v.as_int64()));
-        reply.push_back(248046);   // it ended with "stop": the end token the raw endpoint does not count
+        tok.encode_with_special(g["request"]["body"]["prompt"].as_string(), prompt);
+        tok.encode_with_special(g["output"]["text"].as_string(), reply);
+        const size_t written = reply.size();
+        const auto counts = [&](const json::Value& u) {
+            return u["prompt_tokens"].as_int64() == static_cast<int64_t>(prompt.size()) &&
+                   u["completion_tokens"].as_int64() == static_cast<int64_t>(written) &&
+                   u["total_tokens"].as_int64() == static_cast<int64_t>(prompt.size() + written);
+        };
+        reply.push_back(11);   // it ended with "stop": the end token the raw endpoint does not count
         rig.engine->script(prompt, reply);
         std::string body;
         json::dump(g["request"]["body"], body);
@@ -454,7 +735,8 @@ void test_stream(const text::Tokenizer& tok, const std::string& repo) {
         const json::Value& gb = g["response"]["body"];
         expect(r.status == 200 && keys(rb.root()) == keys(gb) && keys(rb["choices"][0]) == keys(gb["choices"][0]) &&
                    rb["choices"][0]["text"].as_string() == gb["choices"][0]["text"].as_string() &&
-                   rb["choices"][0]["finish_reason"].as_string() == "stop" && dump(rb["usage"]) == dump(gb["usage"]) &&
+                   rb["choices"][0]["finish_reason"].as_string() == "stop" && keys(rb["usage"]) == keys(gb["usage"]) &&
+                   counts(rb["usage"]) &&
                    is_hex_id(rb["id"].as_string(), "cmpl-", 24) && rb["object"].as_string() == "text_completion",
                "raw completion: %s", r.body.c_str());
         json::dump(g["stream"]["request"]["body"], body = {});
@@ -466,8 +748,8 @@ void test_stream(const text::Tokenizer& tok, const std::string& repo) {
         for (const json::Value& l : g["stream"]["response"]["lines"].items()) glines += l.as_string();
         const Sse gsse = parse_sse(glines);
         J ol(sse.data.empty() ? "{}" : sse.data.back()), gl(gsse.data.empty() ? "{}" : gsse.data.back());
-        expect(sse.done && text == gb["choices"][0]["text"].as_string() && sse.data.size() == gsse.data.size() &&
-                   keys(ol["choices"][0]) == keys(gl["choices"][0]) && dump(ol["usage"]) == dump(gl["usage"]) &&
+        expect(sse.done && text == gb["choices"][0]["text"].as_string() && !sse.data.empty() &&
+                   keys(ol["choices"][0]) == keys(gl["choices"][0]) && keys(ol["usage"]) == keys(gl["usage"]) && counts(ol["usage"]) &&
                    ol["object"].as_string() == "text_completion.chunk",
                "raw stream: %zu chunks (Basalt %zu), '%s'", sse.data.size(), gsse.data.size(), text.c_str());
     }
@@ -490,7 +772,9 @@ void test_cancel(const text::Tokenizer& tok) {
         return idle;
     };
 
-    // A client that goes away in the middle of a stream (close, then reset): the slot is free within a round or two.
+    // A client that goes away in the middle of a stream (close, then reset): the slot is free within a few rounds
+    // (10-20 ms quiet; up to 55 ms in a trial while a build ran, 2026-12-23), not when the reply would have ended
+    // (100,000 tokens) or at the next keep-alive (10 s), which the 2 s wait below would not see.
     std::vector<double> freed;
     for (int trial = 0; trial < 6; ++trial) {
         Stream st;
@@ -509,7 +793,7 @@ void test_cancel(const text::Tokenizer& tok) {
             }
         }
         freed.push_back(gone);
-        expect(gone >= 0 && gone < 50, "trial %d: the slot was free after %.1f ms (limit 50)", trial, gone);
+        expect(gone >= 0 && gone < 250, "trial %d: the slot was free after %.1f ms (limit 250)", trial, gone);
     }
     const FakeEngine::Counters c = rig.engine->counters();
     expect(c.cancelled == 6, "engine cancelled %llu of 6", static_cast<unsigned long long>(c.cancelled));
@@ -545,6 +829,37 @@ void test_cancel(const text::Tokenizer& tok) {
         while (idle_slots() != 2 && now_ms() - t < 2000) {
         }
         expect(idle_slots() == 2, "both slots free after the clients left");
+    }
+
+    // An exception on the request's thread while the engine still writes its reply (the ids_taken hook throws after
+    // the first batch): net/http answers 500, and on the way out the request is cancelled and its end waited for
+    // before the Job the engine writes into is freed; the server is idle and answers the next request.
+    {
+        ServerConfig thrower;
+        std::atomic<int> throws{1};
+        thrower.ids_taken = [&throws] {
+            if (throws.fetch_sub(1) == 1) throw std::runtime_error("a test's exception after the first ids");
+        };
+        Rig tr(tok, fo, thrower);
+        const uint64_t before = tr.engine->counters().cancelled;
+        const HttpResult bad = tr.post("/v1/chat/completions", chat_body("long fake:tokens=100000", "\"reasoning_effort\": \"off\""));
+        const uint64_t cancelled = tr.engine->counters().cancelled - before;   // done() came before the destructor returned
+        const StatusCounts after = status_counts(tr);
+        J mon(tr.get("/api/monitor").body);
+        const json::Value& rec = mon["requests"][0];
+        const bool closed = mon["in_flight"].as_int64() == 0 && rec["state"].as_string() == "error" &&
+                            rec["finished_at"].is_number() && rec["http_status"].as_int64() == 500;
+        const int64_t metered = J(tr.get("/metrics").body)["totals"]["requests"].as_int64();
+        expect(closed && metered == after.requests,
+               "an exception while the engine runs the request: the monitor record ends as an error with HTTP 500 (%s), "
+               "/metrics counts it as /v1/status does (%lld, %lld)",
+               closed ? "yes" : "no", static_cast<long long>(metered), static_cast<long long>(after.requests));
+        const HttpResult next = tr.post("/v1/chat/completions", chat_body("hi fake:tokens=3", "\"reasoning_effort\": \"off\""));
+        expect(bad.status == 500 && cancelled == 1 && after.in_flight == 0 && after.requests == 1 && next.status == 200,
+               "an exception while the engine runs the request: HTTP %d, engine cancelled %llu, then in_flight %lld, requests "
+               "%lld; the next request HTTP %d",
+               bad.status, static_cast<unsigned long long>(cancelled), static_cast<long long>(after.in_flight),
+               static_cast<long long>(after.requests), next.status);
     }
 
     // Stopping the server with streams running: they end, stop() returns.
@@ -651,7 +966,9 @@ void test_parallel(const text::Tokenizer& tok) {
     std::sort(times.begin(), times.end());
     const double med = times[times.size() / 2], p99 = times[times.size() * 99 / 100], worst = times.back();
     expect(reading, "the polls ran while the prompt was read");
-    expect(med < 5.0, "status answers during a 32K read: median %.2f ms (limit 5)", med);
+    // The limit catches a server whose status reads wait for the engine (hundreds of ms), not a busy machine: the
+    // median is 0.3-0.6 ms quiet, and reached 8.8 ms in the Mistral fork's run during a CUDA build (2026-12-23).
+    expect(med < 100.0, "status answers during a 32K read: median %.2f ms (limit 100)", med);
     char what[200];
     std::snprintf(what, sizeof what,
                   "12 streams on 4 slots; 400 status reads during a 32K-token read: median %.2f ms, p99 %.2f ms, slowest %.2f ms "

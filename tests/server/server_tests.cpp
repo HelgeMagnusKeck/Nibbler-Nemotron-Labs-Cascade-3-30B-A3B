@@ -1,7 +1,7 @@
 // server_tests.cpp - the server's tests: the HTTP API with the FakeEngine, over real sockets.
 // usage: server_tests [model dir] [golden] [routes] [errors] [stream] [cancel] [parallel] [curl] [dialects] [details]
 //        [order] [think] [security] [curl2] [agents] [dashboard] [vision] [fetch] [modelview] [salt] [nocache] [prediction]
-//        [divergence] [toolmask] [structured]
+//        [divergence] [toolmask] [structured] [fetchguard] [toolrules] [watched] [options]
 //        (none: all)
 #include "src/model/devdirs.h"
 #include <cstring>
@@ -14,8 +14,8 @@ int main(int argc, char** argv) {
     const char* names[] = {"golden", "routes",  "errors", "stream", "cancel",   "parallel", "curl",
                            "dialects", "details", "order", "think", "security", "curl2", "agents", "dashboard", "vision",
                            "fetch", "modelview", "salt", "nocache", "prediction", "divergence", "toolmask",
-                           "structured"};
-    constexpr int kSections = 24;
+                           "structured", "fetchguard", "toolrules", "watched", "options"};
+    constexpr int kSections = 28;
     bool want[kSections] = {};
     bool any = false;
     std::string model = ::fp4::model::dev_model_dir();
@@ -60,6 +60,10 @@ int main(int argc, char** argv) {
     if (want[21]) test_cache_divergence(tok);
     if (want[22]) test_toolmask(tok);
     if (want[23]) test_structured(tok);
+    if (want[24]) test_fetch_guard();
+    if (want[25]) test_tool_rules(tok);
+    if (want[26]) test_watched(tok);
+    if (want[27]) test_options();
     std::printf("server_tests: %lld checks, %lld failed (%.1f s)\n", g_tally.checks, g_tally.fails, (now_ms() - t0) / 1000);
     return g_tally.fails == 0 ? 0 : 1;
 }

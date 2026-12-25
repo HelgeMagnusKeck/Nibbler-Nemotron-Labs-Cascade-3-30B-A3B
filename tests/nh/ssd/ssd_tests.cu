@@ -3,6 +3,8 @@
 // final states, as RMS and worst error relative to the reference's RMS and largest value, for chunk lengths that are
 // and are not multiples of the 32-row chunk, and twice in a row (the state carried into the second call); the same for
 // the fp16 form (xbc in fp16, y written back in fp16) against the same reference. Also times all three at 1024 rows.
+// On the N1X the scan with x's convolution inside (mamba_conv_ssd_rows) against convolution and scan one after the
+// other: the same bits.
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -44,6 +46,92 @@ Err compare(const std::vector<float>& ref, const std::vector<float>& got, const 
     }
     return {std::sqrt(se / (sr + 1e-30)), me / (mr + 1e-30)};
 }
+
+#ifdef NIBBLER_N1X
+// convolution and scan apart and in one, from the same fp16 in_proj rows and states, twice in a row
+bool fused(MambaW w, cudaStream_t s, std::mt19937& rng) {
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> cw(static_cast<size_t>(kMConv) * kConvK), cb(kMConv);
+    for (auto& v : cw) v = 0.5f * nd(rng);
+    for (auto& v : cb) v = 0.1f * nd(rng);
+    float *dcw, *dcb;
+    CK(cudaMalloc(&dcw, cw.size() * 4));
+    CK(cudaMalloc(&dcb, cb.size() * 4));
+    CK(cudaMemcpy(dcw, cw.data(), cw.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dcb, cb.data(), cb.size() * 4, cudaMemcpyHostToDevice));
+    w.conv_w = dcw, w.conv_b = dcb;
+    bool ok = true;
+    for (const int n : {8192, 1024, 1000, 333, 32, 17, 2}) {
+        const size_t nz = static_cast<size_t>(n) * kMInProj, nx = static_cast<size_t>(n) * kMConv, nc = static_cast<size_t>(kMConv) * 3,
+                     ns = static_cast<size_t>(kMInner) * kMState;
+        std::vector<__half> z(nz);
+        std::vector<float> dt(static_cast<size_t>(n) * kMHeads), c0(nc), s0(ns);
+        for (size_t i = 0; i < nz; ++i) z[i] = __float2half_rn(i < (size_t{1} << 23) ? nd(rng) : __half2float(z[i - 7654321]));
+        for (auto& v : dt) v = nd(rng);
+        for (auto& v : c0) v = nd(rng);
+        for (auto& v : s0) v = nd(rng) * 0.1f;
+        __half *dz, *dx[2];
+        float *ddt, *dc[2], *ds[2];
+        CK(cudaMalloc(&dz, nz * 2));
+        CK(cudaMalloc(&ddt, dt.size() * 4));
+        CK(cudaMemcpy(dz, z.data(), nz * 2, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(ddt, dt.data(), dt.size() * 4, cudaMemcpyHostToDevice));
+        for (int f = 0; f < 2; ++f) {
+            CK(cudaMalloc(&dx[f], nx * 2));
+            CK(cudaMalloc(&dc[f], nc * 4));
+            CK(cudaMalloc(&ds[f], ns * 4));
+            CK(cudaMemcpy(dc[f], c0.data(), nc * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(ds[f], s0.data(), ns * 4, cudaMemcpyHostToDevice));
+        }
+        auto run = [&](int f) {
+            if (f) mamba_conv_ssd_rows(w, dz, ddt, kMHeads, n, dc[1], dx[1], ds[1], s);
+            else mamba_conv_rows(w, dz, n, dc[0], dx[0], s), mamba_ssd_rows(w, ddt, kMHeads, dx[0], n, ds[0], s);
+        };
+        for (int call = 0; call < 2; ++call) {
+            std::vector<__half> x[2];
+            std::vector<float> c[2], st[2];
+            for (int f = 0; f < 2; ++f) {
+                x[f].resize(nx), c[f].resize(nc), st[f].resize(ns);
+                run(f);
+                CK(cudaStreamSynchronize(s));
+                CK(cudaGetLastError());
+                CK(cudaMemcpy(x[f].data(), dx[f], nx * 2, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(c[f].data(), dc[f], nc * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(st[f].data(), ds[f], ns * 4, cudaMemcpyDeviceToHost));
+            }
+            size_t bad[3] = {}, odd = 0;
+            for (size_t i = 0; i < nx; ++i) bad[0] += std::memcmp(&x[0][i], &x[1][i], 2) != 0, odd += !std::isfinite(__half2float(x[0][i]));
+            for (size_t i = 0; i < nc; ++i) bad[1] += std::memcmp(&c[0][i], &c[1][i], 4) != 0;
+            for (size_t i = 0; i < ns; ++i) bad[2] += std::memcmp(&st[0][i], &st[1][i], 4) != 0;
+            const bool good = !bad[0] && !bad[1] && !bad[2] && !odd;
+            ok &= good;
+            std::printf("%-5s convolution in the scan, rows %4d call %d: %zu of %zu outputs, %zu + %zu states differ, %zu not finite\n",
+                        good ? "PASS" : "FAIL", n, call + 1, bad[0], nx, bad[1], bad[2], odd);
+        }
+        if (n >= 1024) {
+            cudaEvent_t e0, e1;
+            CK(cudaEventCreate(&e0));
+            CK(cudaEventCreate(&e1));
+            float best[2] = {1e30f, 1e30f};
+            for (int it = 0; it < 10; ++it)
+                for (int f = 0; f < 2; ++f) {
+                    CK(cudaEventRecord(e0, s));
+                    run(f);
+                    CK(cudaEventRecord(e1, s));
+                    CK(cudaEventSynchronize(e1));
+                    float ms;
+                    CK(cudaEventElapsedTime(&ms, e0, e1));
+                    best[f] = std::fmin(best[f], ms);
+                }
+            std::printf("      %d rows: convolution and scan %.1f us, in one %.1f us (x%.2f)\n", n, best[0] * 1e3, best[1] * 1e3, best[0] / best[1]);
+        }
+        cudaFree(dz), cudaFree(ddt);
+        for (int f = 0; f < 2; ++f) cudaFree(dx[f]), cudaFree(dc[f]), cudaFree(ds[f]);
+    }
+    cudaFree(dcw), cudaFree(dcb);
+    return ok;
+}
+#endif
 
 }  // namespace
 
@@ -170,6 +258,9 @@ int main() {
         }
         cudaFree(x1), cudaFree(x2), cudaFree(x3), cudaFree(s1), cudaFree(s2), cudaFree(s3), cudaFree(ddt);
     }
+#ifdef NIBBLER_N1X
+    ok &= fused(w, s, rng);
+#endif
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

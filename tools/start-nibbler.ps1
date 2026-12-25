@@ -84,8 +84,8 @@
 param(
     [string]$Build = '',        # a folder under build\; empty: the newest build that has bin\nibbler.exe
     [int]$Port     = 8085,
-    [int]$Ctx      = 196608,    # 192K: fits a 32 GB GPU share with 8 slots (about 28 GB)
-    [int]$Slots    = 8,         # requests at once
+    [int]$Ctx      = 196608,    # 192K
+    [int]$Slots    = 1,         # requests at once, up to 8 on the N1X: each takes a cache of $Ctx tokens (3 KB a token)
     [double]$KvGib = 0,         # conversation cache (KV pool) in GiB; 0: auto from the free GPU share (4..16)
     [string]$Listen = '127.0.0.1',   # 0.0.0.0 for the LAN (then also set an API key below)
     [string]$ApiKey = '',       # empty: no key

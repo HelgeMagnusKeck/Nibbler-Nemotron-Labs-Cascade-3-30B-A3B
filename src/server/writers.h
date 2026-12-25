@@ -31,7 +31,8 @@ public:
     virtual void text(std::string& out, bool reasoning, std::string_view text) = 0;
     virtual void call_start(std::string& out, uint32_t call, std::string_view id, std::string_view name) = 0;
     virtual void call_args(std::string& out, uint32_t call, std::string_view piece) = 0;
-    virtual void call_end(std::string& out, uint32_t call, bool complete) = 0;
+    // `raw`: the call as the model wrote it (chat::Event::raw), for an answer that cannot carry it as a call.
+    virtual void call_end(std::string& out, uint32_t call, bool complete, std::string_view raw) = 0;
     virtual void keepalive(std::string& out) = 0;
     virtual void finish(std::string& out, const EndInfo& end) = 0;
     virtual void failed(std::string& out, std::string_view message) = 0;   // an engine error after the stream began

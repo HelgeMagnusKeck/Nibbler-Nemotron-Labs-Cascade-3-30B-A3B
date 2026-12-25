@@ -1,12 +1,13 @@
 // gbnf_tests.cpp - the GBNF engine (src/grammar/gbnf.h) on Qwen4's real vocabulary: parse errors with line and column,
 // full-match and prefix recognition (hand-written JSON, a JSON-schema-shaped grammar, recursion, UTF-8, special
-// tokens), fill against the reference matcher (gbnf_ref.h) over all 248,320 ids at states reached by random walks in
+// tokens), fill against the reference matcher (gbnf_ref.h) over all 131,072 ids at states reached by random walks in
 // list and bit mode, rollback consistency, rejected tokens leaving the state alone, and the speed of compile / fill /
 // accept / rollback. Usage: gbnf_tests [model dir] (default: NIBBLER_MODEL_DIR or NIBBLER_MODELS, src/model/devdirs.h).
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <sched.h>
+#include <time.h>
 #endif
 
 #include <algorithm>
@@ -131,7 +132,7 @@ struct Env {
 // ---- grammars ---------------------------------------------------------------------------------------------------
 
 const char* kJson = R"G(# any JSON value, then <|im_end|>
-root   ::= ws value ws <[248046]>
+root   ::= ws value ws <[11]>
 value  ::= object | array | string | number | "true" | "false" | "null"
 object ::= "{" ws ( member ( ws "," ws member )* ws )? "}"
 member ::= string ws ":" ws value
@@ -146,7 +147,7 @@ ws     ::= [ \t\n]*
 // recursive definition.
 const char* kSchema = R"G(root ::= "{" ws "\"name\"" ws ":" ws string ws "," ws "\"age\"" ws ":" ws integer ws ","
   ws "\"kind\"" ws ":" ws kind ws "," ws "\"tags\"" ws ":" ws tags ws ","
-  ws "\"address\"" ws ":" ws address ws "," ws "\"tree\"" ws ":" ws node ws "}" <[248046]>
+  ws "\"address\"" ws ":" ws address ws "," ws "\"tree\"" ws ":" ws node ws "}" <[11]>
 kind    ::= "\"person\"" | "\"company\"" | "\"robot\""
 tags    ::= "[" ws ( string ( ws "," ws string )* ws )? "]"
 address ::= "{" ws "\"street\"" ws ":" ws string ws "," ws "\"zip\"" ws ":" ws integer
@@ -158,32 +159,32 @@ ws      ::= ( " " | "\n" [ \t]{0,16} )?
 )G";
 
 // Characters of every UTF-8 length, classes with multi-byte ranges and a negated class.
-const char* kUtf8 = R"G(root ::= "héllo " [α-ω]+ " " [\u4e00-\u9fff]{2} " " [\U0001F600-\U0001F64F] " " [^a-z\x00-\x1F] "." <[248046]>)G";
+const char* kUtf8 = R"G(root ::= "héllo " [α-ω]+ " " [\u4e00-\u9fff]{2} " " [\U0001F600-\U0001F64F] " " [^a-z\x00-\x1F] "." <[11]>)G";
 
-// Qwen4's call format with special tokens, free text up to a '<' and a right-recursive list.
-const char* kTool = R"G(root ::= <[248058]> "\n<function=" name ">\n" param+ "</function>\n" <[248059]> ( "\n" <[248058]> rest )? <[248046]>
+// The model's call format with special tokens, free text up to a '<' and a right-recursive list.
+const char* kTool = R"G(root ::= <[14]> "\n<function=" name ">\n" param+ "</function>\n" <[15]> ( "\n" <[14]> rest )? <[11]>
 name  ::= "get_weather" | "search" | "get_time"
 param ::= "<parameter=" [a-z_]+ ">\n" [^<]* "\n</parameter>\n"
-rest  ::= "\n<function=" name ">\n</function>\n" <[248059]>
+rest  ::= "\n<function=" name ">\n</function>\n" <[15]>
 )G";
 
 // Right recursion and nesting without JSON: (a,(b,c),d).
-const char* kList = R"G(root ::= list <[248046]>
+const char* kList = R"G(root ::= list <[11]>
 list ::= item ( "," ws list )?
 item ::= [a-z]+ | "(" ws list ws ")" | [0-9]+ ( "." [0-9]* )?
 ws   ::= " "?
 )G";
 
 // A bounded string (maxLength 40) and the text "<tool_call>" spelled as bytes, which the special token must not match.
-const char* kBounded = R"G(root ::= "\"" [^"\\]{0,40} "\"" ( " <tool_call>" )? <[248046]>)G";
+const char* kBounded = R"G(root ::= "\"" [^"\\]{0,40} "\"" ( " <tool_call>" )? <[11]>)G";
 
 // A bound past the longest token (128 bytes): the places more than 128 characters from the bound share one mask.
-const char* kLong = R"G(root ::= "\"" [^"\\]{0,200} "\"" <[248046]>)G";
-const char* kLong1000 = R"G(root ::= "\"" [^"\\]{0,1000} "\"" <[248046]>)G";
+const char* kLong = R"G(root ::= "\"" [^"\\]{0,200} "\"" <[11]>)G";
+const char* kLong1000 = R"G(root ::= "\"" [^"\\]{0,1000} "\"" <[11]>)G";
 
 // State loops (the guard's form): a string of 2..24 characters in which "</ab>" never stands, with a way out of its
 // own after "</" ("!"), then words of at least 3 rounds whose '-' must be followed by a letter or a final "x".
-const char* kStates = R"G(root ::= "\"" @{2,24} t0 "\"" ( " " @{3,} u0 )? <[248046]>
+const char* kStates = R"G(root ::= "\"" @{2,24} t0 "\"" ( " " @{3,} u0 )? <[11]>
 t0 ::= [^"<] @t0 | "<" @t1 | ""
 t1 ::= [^"</] @t0 | "<" @t1 | "/" @t2 | ""
 t2 ::= [^"<a] @t0 | "<" @t1 | "a" @t3 | "!"
@@ -194,7 +195,7 @@ u1 ::= [a-z] @u0 | "x"
 )G";
 
 // A state loop inside a counted loop's round, with a two-byte character among its rounds and a long bound beside.
-const char* kNested = R"G(root ::= ( "[" @{0,9} s0 "]" ){1,10} "\"" @{0,200} a0 "\"" <[248046]>
+const char* kNested = R"G(root ::= ( "[" @{0,9} s0 "]" ){1,10} "\"" @{0,200} a0 "\"" <[11]>
 s0 ::= [^\]<\u00e9] @s0 | "\u00e9" @s1 | "<" @s1 | ""
 s1 ::= [^\]\u00e9] @s0 | "\u00e9" @s1 | ""
 a0 ::= [^"\\<] @a0 | "<" @a1 | ""
@@ -204,7 +205,7 @@ a2 ::= [^"\\<p] @a0 | "<" @a1 | ""
 
 // JSON written with right recursion everywhere (white space, characters, members, elements): the self calls in tail
 // position become loops, so white space and characters are inlined as in kJson.
-const char* kTail = R"G(root    ::= ws value ws <[248046]>
+const char* kTail = R"G(root    ::= ws value ws <[11]>
 value   ::= object | array | string | "true" | "false" | "null" | "-"? [0-9]+
 object  ::= "{" ws members? "}"
 members ::= string ws ":" ws value ws ( "," ws members )?
@@ -230,7 +231,7 @@ std::string big_schema(int props) {
         }
         g += " ws";
     }
-    g += " \"}\" <[248046]>\n";
+    g += " \"}\" <[11]>\n";
     g += "string  ::= \"\\\"\" ( [^\"\\\\\\x00-\\x1F] | \"\\\\\" ( [\"\\\\/bfnrt] | \"u\" [0-9a-fA-F]{4} ) )* \"\\\"\"\n";
     g += "integer ::= \"-\"? ( \"0\" | [1-9] [0-9]* )\n";
     g += "ws      ::= [ \\t\\n]*\n";
@@ -288,6 +289,20 @@ int popcount(const std::vector<uint32_t>& b) {
 
 // ---- parse errors -----------------------------------------------------------------------------------------------
 
+// The processor time of all threads of this program so far: other programs do not add to it.
+double cpu_ms() {
+#ifdef _WIN32
+    FILETIME created, ended, kernel, user;
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &ended, &kernel, &user)) return 0;
+    const auto of = [](const FILETIME& t) { return static_cast<double>(static_cast<uint64_t>(t.dwHighDateTime) << 32 | t.dwLowDateTime); };
+    return (of(kernel) + of(user)) / 1e4;
+#else
+    timespec t{};
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+    return static_cast<double>(t.tv_sec) * 1e3 + static_cast<double>(t.tv_nsec) / 1e6;
+#endif
+}
+
 void test_parse_errors(const Env& env) {
     struct Case {
         const char* text;
@@ -302,8 +317,8 @@ void test_parse_errors(const Env& env) {
         {"root ::= [a-", "unterminated character class"},
         {"root ::= (\"a\"", "'(' without ')'"},
         {"root ::= \"a\" )", "')' without '('"},
-        {"root ::= <[5]>", "is not a special token"},
-        {"root ::= <[248046]", "expected ']>'"},
+        {"root ::= <[1000]>", "is not a special token"},
+        {"root ::= <[11]", "expected ']>'"},
         {"root ::= \"\\q\"", "unknown escape '\\q'"},
         {"root ::= \"\\u12\"", "expected 4 hex digits"},
         {"root ::= \"\\uD800\"", "surrogate"},
@@ -342,7 +357,7 @@ void test_parse_errors(const Env& env) {
     }
     // valid odds and ends: comments, empty alternatives, nested groups, repetition forms, escapes, multi-line rules
     const char* fine[] = {
-        "root ::= \"a\" # comment\n  ( \"b\" | ) \"c\"{2} \"d\"{1,} \"e\"{0,2} [\\]\\[\\-^] . <[248046]>",
+        "root ::= \"a\" # comment\n  ( \"b\" | ) \"c\"{2} \"d\"{1,} \"e\"{0,2} [\\]\\[\\-^] . <[11]>",
         "root ::= x\nx ::= \"\\x41\\u00e9\\U0001F600\\n\\t\\r\\\\\\\"\"",
         "root ::=\n  \"a\"\n  | \"b\"\nother ::= \"c\"",
         "root ::= (((\"a\")))* \"b\"",
@@ -375,24 +390,68 @@ void test_parse_errors(const Env& env) {
         ok += good;
         expect(good, "200 strings: got \"%s\", want \"grammar too expensive\"", err.c_str());
     }
-    // the same with 5,000 strings through compile_gbnf itself: refused by its own limits (2000M steps, 1.5 s) within
-    // about a second and a half, 2.5 s allowed for a busy machine
+    // 5,000 strings compile within the limits: 1361M of the 2000M steps, and about 1 of the 1.5 s. compile_gbnf goes by
+    // the wall clock, which another program can use up; so its two stages run here with its work limits and a far
+    // deadline, and the time that counts is the processor time this program used, per thread
     {
         std::string many = "root ::=";
         for (int i = 0; i < 5000; ++i) many += " \"\\\"\" [^\"]* \"\\\"" + std::to_string(i) + "\"";
         std::string err;
-        const auto t0 = std::chrono::steady_clock::now();
-        CompileStats st;
-        const auto p = compile_gbnf(many, *env.index, err, &st);
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        const bool good = !p && err.find("grammar too expensive") != std::string::npos && ms < 2500;
-        ok += good;
-        expect(good, "5000 strings: got \"%s\" after %.0f ms, want \"grammar too expensive\" within 2.5 s", err.c_str(), ms);
-        // by the work limit on a quiet machine (the server keeps that refusal), by the time limit on a busy one
-        std::printf("5,000 strings refused after %.0f ms (by the %s limit): %s\n", ms, st.timed_out ? "time" : "work",
-                    err.c_str());
+        {
+            const gbnf::BuildOptions limits;
+            const auto far_off = gbnf::deadline_in(60000);
+            gbnf::Budget machine_work(limits.max_machine_work, far_off), steps(limits.max_walk_cost, far_off);
+            gbnf::Ast ast;
+            gbnf::Machine m;
+            gbnf::Masks k;
+            const std::shared_ptr<const gbnf::VocabTrie> trie = gbnf::vocab_trie(*env.index);
+            const auto t0 = std::chrono::steady_clock::now();
+            const double c0 = cpu_ms();
+            const bool built = gbnf::parse(many, gbnf::ParseLimits{}, ast, err) && gbnf::build_machine(ast, many, limits, m, err, &machine_work);
+            const double c1 = cpu_ms();
+            const bool walked = built && gbnf::build_masks(m, *trie, 0, limits.max_walk_cost, k, err, gbnf::kGroupFrom, &steps);
+            const double own = c1 - c0 + (cpu_ms() - c1) / std::max(1, k.threads);
+            const double wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            const bool good = walked && own < limits.max_ms;
+            ok += good;
+            expect(good, "5000 strings: %s, %.0f ms of its own on %d threads (limit %.0f), \"%s\"", walked ? "compiled" : "refused", own,
+                   k.threads, limits.max_ms, err.c_str());
+            std::printf("5,000 strings: %.0fM steps, %.0f ms of its own on %d threads, %.0f ms by the clock\n",
+                        static_cast<double>(steps.spent()) / 1e6, own, k.threads, wall);
+        }
+
+        // Half as many whose strings can also be read another way: 1900M steps, but 4.7 s of them on a quiet machine, three
+        // times the time limit. Refused by the clock, soon after it
+        std::string slow = "root ::=";
+        for (int i = 0; i < 2500; ++i) slow += " \"\\\"\" ( [^\"]* | s ) \"\\\"" + std::to_string(i) + "\"";
+        slow += "\ns ::= [^\"]*";
+        err.clear();
+        const auto ts = std::chrono::steady_clock::now();
+        CompileStats sts;
+        const bool taken = compile_gbnf(slow, *env.index, err, &sts) != nullptr;
+        const double slow_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count();
+        const bool refused = !taken && err.find("compiling it took too long") != std::string::npos && slow_ms < 2500;
+        ok += refused;
+        expect(refused, "2500 strings of two readings: %s after %.0f ms: \"%s\", want \"took too long\" within 2.5 s",
+               taken ? "compiled" : "refused", slow_ms, err.c_str());
+        std::printf("2,500 strings of two readings: %s after %.0f ms\n", taken ? "compiled" : "refused", slow_ms);
+
+        // and with 20 ms to go
+        gbnf::Ast ast;
+        gbnf::Machine m;
+        gbnf::Masks k;
+        std::string late;
+        const bool built = gbnf::parse(many, gbnf::ParseLimits{}, ast, late) && gbnf::build_machine(ast, many, gbnf::BuildOptions{}, m, late);
+        gbnf::Budget budget(gbnf::BuildOptions{}.max_walk_cost, gbnf::deadline_in(20));
+        const auto t1 = std::chrono::steady_clock::now();
+        const bool done = built && gbnf::build_masks(m, *gbnf::vocab_trie(*env.index), 0, 0, k, late, gbnf::kGroupFrom, &budget);
+        const double over = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+        const bool stopped = built && !done && budget.out_of_time() && over < 1000;
+        ok += stopped;
+        expect(stopped, "5000 strings with 20 ms to go: done %d, out of time %d, \"%s\" after %.0f ms", done, budget.out_of_time(),
+               late.c_str(), over);
     }
-    std::printf("parse: %d of %zu error and edge cases right\n", ok, std::size(cases) + std::size(fine) + 2);
+    std::printf("parse: %d of %zu error and edge cases right\n", ok, std::size(cases) + std::size(fine) + 4);
 }
 
 // ---- recognition ------------------------------------------------------------------------------------------------
@@ -516,7 +575,7 @@ void test_recognition(const Env& env) {
     }
     // a token that splits a code point: the halves are allowed exactly where the whole character could stand
     {
-        const auto p = compile(env, R"G(root ::= "x" [é-ë] "y" <[248046]>)G", "split");
+        const auto p = compile(env, R"G(root ::= "x" [é-ë] "y" <[11]>)G", "split");
         if (p) {
             auto s = p->start();
             std::vector<uint32_t> bits;
@@ -538,7 +597,7 @@ void test_recognition(const Env& env) {
     }
     // \xHH is the code point U+00HH (its UTF-8 bytes), as \u00HH; never the raw byte HH. In strings and in classes.
     {
-        const auto p = compile(env, R"G(root ::= "\xE9" [\xEA-\xEF] "\x41" <[248046]>)G", "hex");
+        const auto p = compile(env, R"G(root ::= "\xE9" [\xEA-\xEF] "\x41" <[11]>)G", "hex");
         if (p) {
             auto raw = p->start();
             expect(!raw->accept(env.byte_id[0xE9]), "hex: \\xE9 does not match the raw byte E9");
@@ -727,7 +786,7 @@ void test_masks(const Env& env) {
                         for (uint32_t i = 0; i < y.len; ++i) b[d[i] >> 5] |= 1u << (d[i] & 31);
                         break;
                     case gbnf::NodeMask::kReject:
-                        for (int32_t id = 0; id < trie.base_tokens; ++id) b[static_cast<size_t>(id) >> 5] |= 1u << (id & 31);
+                        for (int32_t id = trie.first_byte; id < trie.vocab; ++id) b[static_cast<size_t>(id) >> 5] |= 1u << (id & 31);
                         for (uint32_t i = 0; i < y.len; ++i) b[d[i] >> 5] &= ~(1u << (d[i] & 31));
                         break;
                     case gbnf::NodeMask::kDelta:
@@ -878,7 +937,7 @@ void speed_path(const Env& env, const char* name, const std::shared_ptr<const Pr
     expect(cold.pct(0.5) < 50 && cold.pct(0.99) < 500, "%s: fill targets (median < 50 us, p99 < 0.5 ms) missed", name);
 }
 
-// A random id of `bits` (and of `only`, if given), or -1: counts instead of listing the up to 248,320 ids.
+// A random id of `bits` (and of `only`, if given), or -1: counts instead of listing the up to 131,072 ids.
 int32_t nth_allowed(const std::vector<uint32_t>& bits, const uint32_t* only, std::mt19937_64& rng) {
     size_t n = 0;
     for (size_t w = 0; w < bits.size(); ++w) n += static_cast<size_t>(std::popcount(only ? bits[w] & only[w] : bits[w]));
@@ -1064,14 +1123,14 @@ int main(int argc, char** argv) {
     env.call_open = env.tok.special_id("<tool_call>");
     env.call_close = env.tok.special_id("</tool_call>");
     expect(singles == 256, "the vocabulary has %d one-byte tokens, want 256", singles);
-    expect(env.im_end == 248046 && env.call_open == 248058 && env.call_close == 248059, "special ids %d %d %d", env.im_end,
+    expect(env.im_end == 11 && env.call_open == 14 && env.call_close == 15, "special ids %d %d %d", env.im_end,
            env.call_open, env.call_close);
     {
         t1 = now_s();
         std::string err;
         const auto p = grammar::compile_gbnf("root ::= \"x\"", *env.index, err);
-        std::printf("tokenizer %s: %d base tokens; TokenIndex %.0f ms; first compile (builds the vocabulary trie) %.1f ms\n",
-                    model.c_str(), env.tok.base_tokens(), index_ms, (now_s() - t1) * 1000);
+        std::printf("tokenizer %s: %d byte tokens; TokenIndex %.0f ms; first compile (builds the vocabulary trie) %.1f ms\n",
+                    model.c_str(), env.tok.vocab_size() - env.tok.special_count(), index_ms, (now_s() - t1) * 1000);
     }
     if (sections[0]) test_parse_errors(env);
     if (sections[1]) test_recognition(env);

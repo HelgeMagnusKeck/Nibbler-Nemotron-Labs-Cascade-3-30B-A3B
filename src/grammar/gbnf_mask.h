@@ -1,5 +1,5 @@
 // gbnf_mask.h - the token masks precomputed per grammar node (the heart of a fast fill): for every node that takes
-// bytes, which base tokens are allowed whatever the stack below (stored as a list, the complement list or a bitset,
+// bytes, which byte tokens are allowed whatever the stack below (stored as a list, the complement list or a bitset,
 // whichever is smallest) and the few that depend on the stack (checked at fill time against the real one). Identical
 // masks are stored once.
 #pragma once
@@ -17,7 +17,7 @@ namespace fp4::grammar::gbnf {
 // In a counted loop's body a token may need more iterations than are left (gbnf_fsm.h Loop): those tokens are listed
 // with what they need, and the mask itself is what holds while enough are left (iterations left >= up_max).
 struct NodeMask {
-    // ids allowed / base ids not allowed / one bit per id / the ids in which it differs from mask `base` (a near-copy:
+    // ids allowed / byte tokens' ids not allowed / one bit per id / the ids in which it differs from mask `base` (a near-copy:
     // a counted string's places near its bound differ by the few long tokens that no longer fit)
     enum Kind : uint8_t { kAccept, kReject, kBits, kDelta };
     Kind kind = kAccept;

@@ -23,12 +23,17 @@
 #include "src/json/json.h"
 #include "src/model/model.h"
 #include "src/nh/cpu_moe.h"
+#include "src/nh/dflash/dflash.h"
 #include "src/nh/kernels.h"
 #include "src/nh/machine.h"
 #include "src/nh/prefill.h"
 #include "src/nh/prefill_run.h"
 #include "src/nh/quant.h"
 #include "src/nh/routing_counts.h"
+#include "src/nh/draft.h"
+#include "src/nh/verify.h"
+#include "src/nh/rows.h"
+#include "src/nh/step.h"
 
 namespace fp4::nh {
 
@@ -78,7 +83,36 @@ struct Model::Impl {
     cudaEvent_t hfork = nullptr, hjoin = nullptr, sfork = nullptr, sjoin = nullptr;
     float *xn_h = nullptr, *rlog_h = nullptr;     // the hint's own xn and router outputs
     cudaGraphExec_t graph = nullptr;
-    cudaGraphExec_t vgraph[kMaxRows + 1] = {};   // verify steps of r rows, captured at first use
+    bool chain = !kHasCorePool;             // steps of 1 to 8 rows as the chains of step.cu, rows.cu (Model::use_chain)
+    cudaGraphExec_t vgraph[kVerifyRows + 1] = {};   // verify steps of r rows, captured at first use
+    // Several sequences (ModelOptions::slots): conv .. vs, ids and position are those of the slot in use; the graphs
+    // above know the slot they were made for and are changed when they run for another (slot_graph).
+    int slot_used = 0;                              // -1: none, batch() ran last
+    int graph_slot = 0, vgraph_slot[kVerifyRows + 1] = {}, vpgraph_slot[kVerifyRows + 1] = {}, cgraph_slot = 0;
+    SlotBatch* slot_batch = nullptr;                // null with one slot
+    BatchTab* batch_tab = nullptr;
+    float *batch_log = nullptr, *batch_raw = nullptr;   // the slots' waiting tokens (SlotMamba)
+    uint32_t* batch_sync = nullptr;
+    PrefillCtx slot0;                               // slot 0's ids, states, K and V
+    // Model::profile_verify: verify steps from graphs of their own with a clock stamp after every stage
+    bool vprof = false;
+    cudaGraphExec_t vpgraph[kVerifyRows + 1] = {};
+    std::vector<const char*> vstage[kVerifyRows + 1];               // what ends at stamp i of that graph
+    uint64_t* vstamps = nullptr;                                    // device [kMaxStamps + kMoeLayers]
+    std::vector<std::pair<std::string, double>> vsum[kVerifyRows + 1];   // stage -> ms over all steps
+    double vgpu_ms[kVerifyRows + 1] = {}, vhost_ms[kVerifyRows + 1] = {};
+    int vsteps[kVerifyRows + 1] = {};
+    uint64_t vreads[kVerifyRows + 1] = {};                          // experts read, summed over the MoE layers
+    static constexpr int kMaxStamps = 1024;
+    // kRowSteps (verify.h): the host's word to a step, the rows kept for the Mamba states, the choices by expert
+    VerifyIn* vin = nullptr;                // mapped
+    VerifyCtl* vctl = nullptr;
+    float *zk = nullptr, *bk = nullptr;     // [Mamba layer][2][kVerifyRows][kMInProj] and [..][kMConv]
+    float* v_part = nullptr;                // attn_rows' scratch
+    RowItem* v_items = nullptr;
+    SplitX xs_a{}, xs_b{}, xs_h{};          // the step's own path, the shared expert's branch, the experts
+    cudaGraphExec_t cgraph = nullptr;       // commit()
+    bool pending = false;                   // the last step's kept rows are not in the states yet
 
     // GPU memory: one block for weights, one for work buffers and states
     uint8_t* wblock = nullptr;
@@ -118,6 +152,7 @@ struct Model::Impl {
     SampleOut* sout = nullptr;         // the sampler's answer per step: [kMaxRows], one per row of a verify step
     SampleParams* sparams = nullptr;   // device
     std::unique_ptr<CpuMoe> cpu;       // null without `cores`
+    std::unique_ptr<DFlash> drafter;   // null without ModelOptions::draft_model
     bool cores = true;                 // some experts are not on the GPU: jobs for the cores, streamed prompts. False
                                        // when all fit (the N1X): no jobs, no waits, no read-ahead, no trades
     void wake_cores() { if (cpu) cpu->wake(); }
@@ -126,6 +161,9 @@ struct Model::Impl {
     float *x = nullptr, *xn = nullptr, *zx = nullptr, *xbc = nullptr, *ym = nullptr, *ymn = nullptr;
     float *qkvb = nullptr, *attn = nullptr, *part = nullptr, *rlog = nullptr, *shh = nullptr, *sho = nullptr;
     float *hh = nullptr, *yexp = nullptr, *logits = nullptr;
+    int logits_row = 0;                // the row of `logits` the last token was chosen from
+    uint32_t prompt_draw = 0;          // the sampler's calls before the last one of the last prefill()
+    MemoryUse mem;                     // MemoryUse, filled by load()
     int *ids = nullptr, *pos = nullptr, *prompt_end = nullptr;
     uint32_t* counter = nullptr;
     uint32_t* hint_counter = nullptr;
@@ -133,6 +171,11 @@ struct Model::Impl {
     uint32_t* route_counts = nullptr;   // decode's expert choices (MoeSel::route_counts), zeroed at load
     uint8_t* route_trace = nullptr;     // ModelOptions::route_trace: [max_ctx][23][6] experts chosen per position
     int *gpu_list = nullptr, *gpu_n = nullptr;
+    uint32_t* sync_mem = nullptr;       // [kStepSyncWords] step.h's StepSync
+    float* slog = nullptr;              // [kMambaLayers][kStepLog][kStepLogRow] step.h's log
+    float* craw = nullptr;              // [kMambaLayers][kMaxRows][kMConv] the last rows.h step's conv inputs
+    uint32_t* rsync_mem = nullptr;      // [kRowSyncWords] rows.h's RowSync
+    RowUnit* v_units = nullptr;
     float* gpu_w = nullptr;
     // the adaptive hot set (ModelOptions::adapt_spares, swap_tick)
     int n_spare = 0;
@@ -168,6 +211,17 @@ struct Model::Impl {
     uint16_t *kc = nullptr, *vc = nullptr;
     uint8_t *k8 = nullptr, *v8 = nullptr;   // kv8 (opt.kv8): codes and scales instead of kc, vc
     uint16_t *ks = nullptr, *vs = nullptr;
+    // The arrays of the cache with their bytes per position and layer ([layer][max_ctx] each): kv8's codes and scales,
+    // or the FP16 rows.
+    struct KvPart {
+        uint8_t* gpu;
+        size_t row;
+    };
+    std::vector<KvPart> kv_parts() const {
+        auto b = [](uint16_t* p) { return reinterpret_cast<uint8_t*>(p); };
+        if (opt.kv8) return {{k8, kKVDim}, {v8, kKVDim}, {b(ks), kKVDim / 64 * 2}, {b(vs), kKVDim / 64 * 2}};
+        return {{b(kc), kKVDim * 2}, {b(vc), kKVDim * 2}};
+    }
     int position = 0;
 
     // attention layer s's cache
@@ -198,6 +252,11 @@ struct Model::Impl {
         if (graph) cudaGraphExecDestroy(graph);
         for (auto g : vgraph)
             if (g) cudaGraphExecDestroy(g);
+        if (cgraph) cudaGraphExecDestroy(cgraph);
+        if constexpr (kRowSteps) delete slot_batch;
+        for (auto g : vpgraph)
+            if (g) cudaGraphExecDestroy(g);
+        if (vstamps) cudaFree(vstamps);
         if (stream) cudaStreamDestroy(stream);
         if (hstream) cudaStreamDestroy(hstream);
         if (hfork) cudaEventDestroy(hfork);
@@ -556,48 +615,64 @@ struct Model::Impl {
         return counts;
     }
 
-    Result<void> load() {
+    // plan_free: only work out `mem` for a GPU with that many bytes free (Model::plan), up to the point where the first
+    // memory would be taken; what would refuse the load is then in mem.error.
+    Result<void> load(const uint64_t* plan_free = nullptr) {
         const auto t0 = std::chrono::steady_clock::now();
+        opt.slots = kRowSteps ? std::clamp(opt.slots, 1, kMaxSlots) : 1;
         auto idx = model::TensorIndex::open(opt.dir);
         if (!idx) return fail_with("reading the checkpoint", idx.error());
         index = std::move(*idx);
-        FP4_TRY(map_files());
-
-        CK(cudaSetDeviceFlags(cudaDeviceScheduleSpin | cudaDeviceMapHost));
-        CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-        CK(cudaStreamCreateWithFlags(&hstream, cudaStreamNonBlocking));
-        CK(cudaEventCreateWithFlags(&hfork, cudaEventDisableTiming));
-        CK(cudaEventCreateWithFlags(&hjoin, cudaEventDisableTiming));
-        CK(cudaEventCreateWithFlags(&sfork, cudaEventDisableTiming));
-        CK(cudaEventCreateWithFlags(&sjoin, cudaEventDisableTiming));
-        size_t free_b = 0, total_b = 0;
-        CK(cudaMemGetInfo(&free_b, &total_b));
+        size_t free_b = plan_free ? static_cast<size_t>(*plan_free) : 0, total_b = 0;
+        if (!plan_free) {
+            FP4_TRY(map_files());
+            CK(cudaSetDeviceFlags(cudaDeviceScheduleSpin | cudaDeviceMapHost));
+            CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+            CK(cudaStreamCreateWithFlags(&hstream, cudaStreamNonBlocking));
+            CK(cudaEventCreateWithFlags(&hfork, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&hjoin, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&sfork, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&sjoin, cudaEventDisableTiming));
+        }
+        if (!opt.draft_model.empty()) {   // before the experts share out what is free
+            mem.drafter = DFlash::gpu_bytes(opt.slots), mem.drafter_pinned = DFlash::host_bytes();
+            free_b -= std::min<size_t>(free_b, mem.drafter);
+            if (!plan_free) {
+                auto d = DFlash::load(opt.draft_model, stream, opt.slots);
+                if (!d) return fail_with("the draft model", d.error());
+                drafter = std::move(*d);
+            }
+        }
+        if (!plan_free) CK(cudaMemGetInfo(&free_b, &total_b));
         const uint64_t reserve = static_cast<uint64_t>(opt.reserve_mib) << 20;
-        if (free_b < reserve + (uint64_t(2) << 30)) return fail("only {} MiB free on the GPU", free_b >> 20);
+        if (free_b < reserve + (uint64_t(2) << 30)) {
+            mem.error = std::format("only {} MiB free on the GPU", free_b >> 20);
+            if (!plan_free) return fail("{}", mem.error);
+        }
 
         // work buffers and states first (their sizes are known)
         const int ms = attn_max_splits(opt.max_ctx);
         struct Buf { void** p; uint64_t bytes; };
-        const uint64_t kv_pos = static_cast<uint64_t>(kAttnLayers) * opt.max_ctx;
+        const uint64_t slots = static_cast<uint64_t>(opt.slots), kv_pos = slots * kAttnLayers * opt.max_ctx;
         std::vector<Buf> bufs = {
-            {reinterpret_cast<void**>(&x), kMaxRows * kHidden * 4ull},
-            {reinterpret_cast<void**>(&xn), kMaxRows * kHidden * 4ull},
+            {reinterpret_cast<void**>(&x), kVerifyRows * kHidden * 4ull},
+            {reinterpret_cast<void**>(&xn), kVerifyRows * kHidden * 4ull},
             {reinterpret_cast<void**>(&zx), kMaxRows * kMInProj * 4ull},
             {reinterpret_cast<void**>(&xbc), kMaxRows * kMConv * 4ull},
-            {reinterpret_cast<void**>(&ym), kMaxRows * kMInner * 4ull},
-            {reinterpret_cast<void**>(&ymn), kMaxRows * kMInner * 4ull},
-            {reinterpret_cast<void**>(&qkvb), kMaxRows * kQKV * 4ull},
-            {reinterpret_cast<void**>(&attn), kMaxRows * kQDim * 4ull},
+            {reinterpret_cast<void**>(&ym), kVerifyRows * kMInner * 4ull},
+            {reinterpret_cast<void**>(&ymn), kVerifyRows * kMInner * 4ull},
+            {reinterpret_cast<void**>(&qkvb), kVerifyRows * kQKV * 4ull},
+            {reinterpret_cast<void**>(&attn), kVerifyRows * kQDim * 4ull},
             {reinterpret_cast<void**>(&part), kMaxRows * 2ull * ms * 16 * 130 * 4},
-            {reinterpret_cast<void**>(&rlog), kMaxRows * kExperts * 4ull},
+            {reinterpret_cast<void**>(&rlog), kVerifyRows * kExperts * 4ull},
             {reinterpret_cast<void**>(&xn_h), kHidden * 4ull},
             {reinterpret_cast<void**>(&rlog_h), kExperts * 4ull},
-            {reinterpret_cast<void**>(&shh), kMaxRows * kSharedInter * 4ull},
-            {reinterpret_cast<void**>(&sho), kMaxRows * kHidden * 4ull},
+            {reinterpret_cast<void**>(&shh), kVerifyRows * kSharedInter * 4ull},
+            {reinterpret_cast<void**>(&sho), kVerifyRows * kHidden * 4ull},
             {reinterpret_cast<void**>(&hh), kTopK * kInter * 4ull},
             {reinterpret_cast<void**>(&yexp), kTopK * kHidden * 4ull},
-            {reinterpret_cast<void**>(&logits), kMaxRows * static_cast<uint64_t>(kVocab) * 4},
-            {reinterpret_cast<void**>(&ids), (opt.max_ctx + 16) * 4ull},
+            {reinterpret_cast<void**>(&logits), kVerifyRows * static_cast<uint64_t>(kVocab) * 4},
+            {reinterpret_cast<void**>(&ids), slots * id_stride() * 4},
             {reinterpret_cast<void**>(&pos), 256},
             {reinterpret_cast<void**>(&prompt_end), 256},
             {reinterpret_cast<void**>(&counter), 256},
@@ -607,19 +682,48 @@ struct Model::Impl {
             {reinterpret_cast<void**>(&route_trace), static_cast<uint64_t>(opt.route_trace) * opt.max_ctx * kMoeLayers * kTopK},
             {reinterpret_cast<void**>(&sparams), 256},
             {reinterpret_cast<void**>(&gpu_list), 256},
+            {reinterpret_cast<void**>(&sync_mem), kStepSyncWords * 4ull},
+            {reinterpret_cast<void**>(&slog), kHasCorePool ? 0 : kMambaLayers * kStepLog * kStepLogRow * 4ull},
+            {reinterpret_cast<void**>(&craw), kHasCorePool ? 0 : kMambaLayers * kMaxRows * kMConv * 4ull},
+            {reinterpret_cast<void**>(&rsync_mem), kHasCorePool ? 0 : kRowSyncWords * 4ull},
+            {reinterpret_cast<void**>(&v_units), kHasCorePool ? 0 : kMaxRows * kTopK * sizeof(RowUnit)},
             {reinterpret_cast<void**>(&gpu_n), 256},
             {reinterpret_cast<void**>(&gpu_w), 256},
-            {reinterpret_cast<void**>(&v_ids), kMaxRows * kTopK * 4ull},
-            {reinterpret_cast<void**>(&v_wts), kMaxRows * kTopK * 4ull},
+            {reinterpret_cast<void**>(&v_ids), kVerifyRows * kTopK * 4ull},
+            {reinterpret_cast<void**>(&v_wts), kVerifyRows * kTopK * 4ull},
             {reinterpret_cast<void**>(&v_counts), kExperts * 4ull},
-            {reinterpret_cast<void**>(&v_list), kMaxRows * kTopK * 4ull},
             {reinterpret_cast<void**>(&v_n), 256},
-            {reinterpret_cast<void**>(&v_w), kMaxRows * kTopK * kMaxRows * 4ull},
-            {reinterpret_cast<void**>(&v_hh), static_cast<uint64_t>(kMaxRows) * kTopK * kMaxRows * kInter * 4},
-            {reinterpret_cast<void**>(&v_yexp), static_cast<uint64_t>(kMaxRows) * kTopK * kMaxRows * kHidden * 4},
-            {reinterpret_cast<void**>(&conv), static_cast<uint64_t>(kMambaLayers) * kMConv * 3 * 4},
-            {reinterpret_cast<void**>(&ssm), static_cast<uint64_t>(kMambaLayers) * kMHeads * kMHeadDim * kMState * 4},
+            {reinterpret_cast<void**>(&conv), slots * kConvStateBytes},
+            {reinterpret_cast<void**>(&ssm), slots * kSsmStateBytes},
         };
+        if (slots > 1) {
+            bufs.push_back({reinterpret_cast<void**>(&batch_tab), sizeof(BatchTab)});
+            bufs.push_back({reinterpret_cast<void**>(&batch_sync), kRowSyncWords * 4ull});
+            bufs.push_back({reinterpret_cast<void**>(&batch_log), kMambaLayers * slots * kStepLog * kStepLogRow * 4});
+            bufs.push_back({reinterpret_cast<void**>(&batch_raw), kMambaLayers * slots * kMaxRows * kMConv * 4});
+        }
+        if constexpr (kRowSteps) {
+            const uint64_t vr = kVerifyRows;
+            bufs.push_back({reinterpret_cast<void**>(&vctl), 256});
+            bufs.push_back({reinterpret_cast<void**>(&v_part), attn_rows_part(kVerifyRows)});
+            bufs.push_back({reinterpret_cast<void**>(&zk), kMambaLayers * 2 * vr * kMInProj * 4});
+            bufs.push_back({reinterpret_cast<void**>(&bk), kMambaLayers * 2 * vr * kMConv * 4});
+            bufs.push_back({reinterpret_cast<void**>(&xs_h.x), vr * kTopK * kInter * 4});
+            bufs.push_back({reinterpret_cast<void**>(&xs_h.inv), vr * kTopK * 4});
+            for (SplitX* b : {&xs_a, &xs_b}) {
+                bufs.push_back({reinterpret_cast<void**>(&b->x), vr * kMInner * 4});
+                bufs.push_back({reinterpret_cast<void**>(&b->inv), vr * 4});
+            }
+            bufs.push_back({reinterpret_cast<void**>(&v_items), moe_items_max(kVerifyRows) * sizeof(RowItem)});
+            bufs.push_back({reinterpret_cast<void**>(&v_hh), vr * kTopK * kInter * 4});
+            bufs.push_back({reinterpret_cast<void**>(&v_yexp), vr * kTopK * kHidden * 4});
+        } else {
+            bufs.push_back({reinterpret_cast<void**>(&v_list), kMaxRows * kTopK * 4ull});
+            bufs.push_back({reinterpret_cast<void**>(&v_w), kMaxRows * kTopK * kMaxRows * 4ull});
+            bufs.push_back({reinterpret_cast<void**>(&v_hh), static_cast<uint64_t>(kMaxRows) * kTopK * kMaxRows * kInter * 4});
+            bufs.push_back({reinterpret_cast<void**>(&v_yexp), static_cast<uint64_t>(kMaxRows) * kTopK * kMaxRows * kHidden * 4});
+        }
+        const size_t kv_from = bufs.size();
         if (opt.kv8) {
             bufs.push_back({reinterpret_cast<void**>(&k8), kv_pos * kKVDim});
             bufs.push_back({reinterpret_cast<void**>(&v8), kv_pos * kKVDim});
@@ -630,7 +734,10 @@ struct Model::Impl {
             bufs.push_back({reinterpret_cast<void**>(&vc), kv_pos * kKVDim * 2});
         }
         uint64_t work = 0;
-        for (const auto& b : bufs) work += (b.bytes + 255) & ~uint64_t(255);
+        for (size_t i = 0; i < bufs.size(); ++i) {
+            work += (bufs[i].bytes + 255) & ~uint64_t(255);
+            if (i >= kv_from) mem.kv += (bufs[i].bytes + 255) & ~uint64_t(255);
+        }
 
         // the dense weights' size
         uint64_t dense_bytes = 0;
@@ -652,6 +759,8 @@ struct Model::Impl {
             if (const char* v = std::getenv("NIBBLER_PREFILL_SLOTS")) psz.slots = std::atoi(v);   // A B runs
             psz.f16_sums = opt.prompt_f16_sums;
             psz.f8 = opt.prompt_f8;
+            psz.moe4 = opt.prompt_moe4;
+            psz.attn4 = opt.prompt_attn4;
             psz.pv16 = opt.prompt_pv16;
             psz.kv8 = opt.kv8;
             psz.k8 = opt.prompt_k8;
@@ -659,6 +768,7 @@ struct Model::Impl {
             if (opt.prefill_sub_rows > 0) psz.sub_rows = opt.prefill_sub_rows;
             psz.cpu_max_rows = opt.prefill_cpu_rows;
             prefill_bytes = PrefillRunner::bytes_needed(psz, opt.max_ctx) + 4096;
+            mem.buffers = PrefillRunner::pinned_bytes(psz, kHasCorePool);
             // the lent tier needs the verify graphs: the prompt path's own verify step uses all of its memory
             const bool state_copy = static_cast<uint64_t>(psz.slots) * kExpertBytes >= kConvStateBytes + kSsmStateBytes;
             if (opt.lend && opt.verify_graph && state_copy && opt.adapt_spares > 0)
@@ -685,13 +795,18 @@ struct Model::Impl {
                 total_choices += (*stats)[l][e];
             }
         std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-        const int can_hold0 = static_cast<int>(budget / static_cast<int64_t>(kExpertBytes + 512));
-        cores = can_hold0 < kMoeLayers * kExperts;
+        int can_hold0 = static_cast<int>(budget / static_cast<int64_t>(kExpertBytes + 512));
+        cores = kHasCorePool || can_hold0 < kMoeLayers * kExperts;   // the pool's kernels take a job for granted (kernels.cu)
         if constexpr (!kHasCorePool) {
-            if (cores)
-                return fail("the GPU has room for {} of the {} routed experts ({} MiB free): this build needs all of them "
-                            "there. Raise the GPU's share of the memory (NVIDIA app), close programs that use the GPU, or "
-                            "take a smaller --ctx", can_hold0, kMoeLayers * kExperts, free_b >> 20);
+            if (cores) {
+                mem.error = std::format("the GPU has room for {} of the {} routed experts ({} MiB free): this build needs "
+                                        "all of them there. Raise the GPU's share of the memory (NVIDIA app), close "
+                                        "programs that use the GPU, or take a smaller --ctx",
+                                        can_hold0, kMoeLayers * kExperts, free_b >> 20);
+                if (!plan_free) return fail("{}", mem.error);
+                can_hold0 = kMoeLayers * kExperts;   // the plan goes on with what it would take
+                cores = false;
+            }
         }
         n_spare = cores && can_hold0 > 2 * opt.adapt_spares ? std::max(0, opt.adapt_spares) : 0;
         const int can_hold = can_hold0 - n_spare;
@@ -729,7 +844,27 @@ struct Model::Impl {
         rep.cold_experts = kMoeLayers * kExperts - n_hot;
         rep.hot_share = total_choices > 0 ? hot_choices / total_choices : 0.0;
 
-        wsize = fixed + static_cast<uint64_t>(n_hot + n_spare) * ((kExpertBytes + 512 + 255) & ~uint64_t(255));
+        constexpr uint64_t kBlock = (kExpertBytes + 512 + 255) & ~uint64_t(255);
+        wsize = fixed + static_cast<uint64_t>(n_hot + n_spare) * kBlock;
+        mem.experts = static_cast<uint64_t>(n_hot + n_spare) * kBlock;
+        mem.states = slots * (kConvStateBytes + kSsmStateBytes);
+        mem.prompt = (prefill_bytes + 255) & ~uint64_t(255);
+        mem.work = work - mem.kv - mem.states;
+        mem.dense = fixed - work - mem.prompt;
+        mem.device = wsize + mem.drafter;
+        mem.reserve = reserve;
+        mem.least = mem.drafter + fixed + (kHasCorePool ? 0 : static_cast<uint64_t>(kMoeLayers) * kExperts * kBlock);
+        mem.gpu_experts = n_hot;
+        mem.ram_experts = kMoeLayers * kExperts - n_hot;
+        mem.embedding = static_cast<uint64_t>(kVocab) * kHidden * 2;
+        mem.cold_experts = static_cast<uint64_t>(mem.ram_experts) * kExpertBytes;
+        mem.buffers += sizeof(MoeJob) + sizeof(MoeDone) + sizeof(MoeHint) + kVerifyRows * sizeof(SampleOut);
+        if constexpr (kRowSteps)
+            mem.buffers += sizeof(VerifyIn) + sizeof(StepIn) + (slots > 1 ? SlotBatch::pinned_bytes() : 0);
+        mem.staging = r8_bytes(kVocab, kHidden);
+        mem.pinned = mem.embedding + mem.cold_experts + mem.buffers + mem.drafter_pinned;
+        mem.kv_position = static_cast<int>(kAttnLayers * (opt.kv8 ? kKVDim * 2 + 4 * 2 * 2 : kKVDim * 2 * 2));
+        if (plan_free) return {};
         CK(cudaMalloc(&wblock, wsize));
         for (const auto& b : bufs) {
             *b.p = walloc(b.bytes);
@@ -926,6 +1061,19 @@ struct Model::Impl {
         CK(cudaMemcpy(gpu_slot, slot.data(), slot.size() * 2, cudaMemcpyHostToDevice));
         hot_up_host = hu;
         hot_down_host = hd;
+#ifdef NIBBLER_N1X
+        CK(cudaHostAlloc(reinterpret_cast<void**>(&step_in), sizeof(StepIn), cudaHostAllocMapped | cudaHostAllocPortable));
+        *step_in = {0, 1, 0, 0};
+        CK(cudaMemset(sync_mem, 0, kStepSyncWords * 4));
+        CK(cudaMemset(rsync_mem, 0, kRowSyncWords * 4));
+        sync = {sync_mem, sync_mem + 1, sync_mem + 1 + kMambaLayers, sync_mem + 1 + kMambaLayers + kMoeLayers};
+        // step.cu computes a block's address instead of loading it from the tables
+        pool = {hu[0].nib, hu.size() > 1 ? static_cast<size_t>(hu[1].nib - hu[0].nib) : 0, hot_up, hot_down};
+        for (size_t i = 0; i < hu.size(); ++i)
+            if (hu[i].nib != pool.base + i * pool.stride || hu[i].scl != hu[i].nib + r8_nib_bytes(kInter, kHidden) ||
+                hd[i].nib != hu[i].nib + kExpertUpBytes || hd[i].scl != hd[i].nib + r8_nib_bytes(kHidden, kInter))
+                return fail("expert block {} is not where step.cu looks for it", i);
+#endif
         slot_host = slot;
         cold_host.assign(slot.size(), nullptr);
         cold_gs_up.assign(slot.size(), 0.0f);
@@ -962,8 +1110,12 @@ struct Model::Impl {
         // mapped words for the handoff and the token
         CK(cudaHostAlloc(reinterpret_cast<void**>(&job), sizeof(MoeJob), cudaHostAllocMapped | cudaHostAllocPortable));
         CK(cudaHostAlloc(reinterpret_cast<void**>(&done), sizeof(MoeDone), cudaHostAllocMapped | cudaHostAllocPortable));
-        CK(cudaHostAlloc(reinterpret_cast<void**>(&sout), kMaxRows * sizeof(SampleOut), cudaHostAllocMapped | cudaHostAllocPortable));
-        std::memset(sout, 0, kMaxRows * sizeof(SampleOut));
+        CK(cudaHostAlloc(reinterpret_cast<void**>(&sout), kVerifyRows * sizeof(SampleOut), cudaHostAllocMapped | cudaHostAllocPortable));
+        std::memset(sout, 0, kVerifyRows * sizeof(SampleOut));
+        if constexpr (kRowSteps) {
+            CK(cudaHostAlloc(reinterpret_cast<void**>(&vin), sizeof(VerifyIn), cudaHostAllocMapped | cudaHostAllocPortable));
+            std::memset(vin, 0, sizeof(VerifyIn));
+        }
         FP4_TRY(set_sampling(greedy()));
         CK(cudaHostAlloc(reinterpret_cast<void**>(&hint), sizeof(MoeHint), cudaHostAllocMapped | cudaHostAllocPortable));
         std::memset(job, 0, sizeof(MoeJob));
@@ -999,12 +1151,15 @@ struct Model::Impl {
             pc.cpu = cpu.get();
             pc.cold_rank = cold_rank_host.data();
             pc.calib = calib.data();
+            pc.drafter = drafter.get();
             PrefillRunner::Sizes psz;
             psz.max_rows = std::min(opt.prefill_rows, opt.max_ctx);   // no chunk is longer than the context
             psz.slots = opt.prefill_slots;
             if (const char* v = std::getenv("NIBBLER_PREFILL_SLOTS")) psz.slots = std::atoi(v);   // A B runs
             psz.f16_sums = opt.prompt_f16_sums;
             psz.f8 = opt.prompt_f8;
+            psz.moe4 = opt.prompt_moe4;
+            psz.attn4 = opt.prompt_attn4;
             psz.pv16 = opt.prompt_pv16;
             psz.kv8 = opt.kv8;
             psz.k8 = opt.prompt_k8;
@@ -1019,16 +1174,26 @@ struct Model::Impl {
         }
 #endif
 
+        if (drafter) FP4_TRY(drafter->bind({dev(emb), lm_head, ids, pos, id_stride()}));
         FP4_TRY(build_graph());
 #ifdef FP4_NH_PREFILL
-        if (runner && opt.verify_graph && runner->state_copy())   // captured now, not in a request's first token
-            for (int r = 1; r <= kMaxRows; ++r)
-                if (auto g = verify_graph(r); !g) return std::unexpected(g.error());
+        if (runner && opt.verify_graph && (kRowSteps || runner->state_copy()))   // captured now, not in a request's first token
+            for (int r = 1; r <= kVerifyRows; ++r)
+                if (r <= kMaxRows || kStepCost.c[r] > 0.0f)
+                    if (auto g = verify_graph(r); !g) return std::unexpected(g.error());
+        if constexpr (kRowSteps) {
+            pending = true;   // captures commit()'s graph; nothing waits, so running it changes nothing
+            FP4_TRY(commit());
+        }
 #endif
+        if constexpr (kRowSteps)
+            if (opt.slots > 1) FP4_TRY(build_batch());
         rep.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (opt.verbose)
             std::printf("loaded in %.1f s: GPU %.2f GB (hot experts %d, %.0f %% of calibration choices; %d lent blocks), pinned RAM %.2f GB, %d core threads\n",
                         rep.seconds, rep.gpu_bytes / 1e9, n_hot, rep.hot_share * 100, n_lend, rep.pinned_bytes / 1e9, cpu ? cpu->threads() : 0);
+        if (opt.verbose && drafter)
+            std::printf("draft model: %.0f MB on the GPU, %.0f MB of pinned RAM\n", mem.drafter / 1e6, mem.drafter_pinned / 1e6);
         maps.clear();   // the mapping is no longer needed
         return {};
     }
@@ -1058,6 +1223,8 @@ struct Model::Impl {
         std::vector<cudaEvent_t> ev;
         std::vector<const char*> label;
         size_t used = 0;
+        bool captured = false;             // the marks go into a graph
+        cudaError_t err = cudaSuccess;     // the first mark that failed
         void mark(const char* what) {
             if (used == ev.size()) {
                 cudaEvent_t e;
@@ -1066,12 +1233,164 @@ struct Model::Impl {
                 label.push_back(what);
             }
             label[used] = what;
-            cudaEventRecordWithFlags(ev[used++], s, cudaEventRecordExternal);   // a timing node when captured
+            // a timing node when captured; outside a capture the N1X's driver refuses the external flag (error 401)
+            const cudaError_t e = cudaEventRecordWithFlags(ev[used++], s, captured ? cudaEventRecordExternal : cudaEventRecordDefault);
+            if (err == cudaSuccess) err = e;
         }
     };
 
+#ifdef NIBBLER_N1X
+    ExpertPool pool{};   // the experts' blocks for step.cu (set by load)
+    StepSync sync{};     // in sync_mem
+    StepIn* step_in = nullptr;   // mapped
+    // the tokens in slog that the stored Mamba states lack, as StepIn has them
+    int pend = 0, first = 0, raw = 0;
+    int alone = 0;       // steps of the chains since something else needed the states
+
+    // Before a launch of the plain chain (none running). The first two steps store the states at once: settle() costs
+    // about what two unstored steps save.
+    void plan_step() {
+        const bool store = alone < 2 || pend >= kStepWait - 1;
+        *step_in = {pend, store, first, raw};
+        if (store) first = (first + pend + 1) % kStepLog, pend = 0;
+        else ++pend;
+        raw = 0;
+        ++alone;
+    }
+    // Before a launch of the chain of r rows, and behind it, when the first `kept` of them are known to stay.
+    void plan_rows(int r) {
+        const bool store = pend > 0 && pend + r > kStepWait;
+        *step_in = {pend, store, first, raw};
+        if (store) first = (first + pend) % kStepLog, pend = 0;
+        ++alone;
+    }
+    void keep_rows(int kept) {
+        pend += kept;
+        raw = kept;
+    }
+
+    // The matrix layer l starts with (behind the last layer the head).
+    Ahead first_product(int l) const {
+        if (l == kLayers) return step_ahead(lm_head);
+        const Layer& L = layers[l];
+        return step_ahead(layer_kind(l) == Kind::mamba ? L.in_proj : layer_kind(l) == Kind::attn ? L.qkv : L.sh_up);
+    }
+
+    // enqueue() for the N1X: step.cu's chain, every expert on the GPU. The same bits as enqueue().
+    void enqueue_chain(Prof* prof, float* trace) {
+        constexpr size_t kLayerLog = static_cast<size_t>(kStepLog) * kStepLogRow;
+        auto mark = [&](const char* what) { if (prof) prof->mark(what); };
+        const MoeSel sel{gpu_list, gpu_w, gpu_n, counter, route_counts, opt.route_trace ? route_trace : nullptr,
+                         route_last ? dev(route_last) : nullptr, pos, opt.max_ctx, gpu_n_hist};
+        mark("start");
+        step_embed(dev(emb), ids, pos, x, stream);
+        mark("embed");
+        for (int l = 0; l < kLayers; ++l) {
+            const Layer& L = layers[l];
+            const int s = layer_slot(l);
+            const Ahead next = first_product(l + 1);
+            switch (layer_kind(l)) {
+            case Kind::mamba:
+                step_in_proj(L.in_proj, L.norm, L.mw, x, conv + static_cast<size_t>(s) * kMConv * 3,
+                             craw + static_cast<size_t>(s) * kMaxRows * kMConv, zx, slog + s * kLayerLog, dev(step_in), sync, s,
+                             step_ahead(L.out_proj), stream);
+                mark("mamba in_proj");
+                step_ssm(L.mw, slog + s * kLayerLog, dev(step_in), ssm + static_cast<size_t>(s) * kMHeads * kMHeadDim * kMState,
+                         ym, sync, s, stream);
+                mark("mamba step");
+                step_out_proj(L.out_proj, L.mw, ym, zx, x, next, stream);
+                mark("mamba out_proj");
+                break;
+            case Kind::attn:
+                step_qkv(L.qkv, L.norm, x, qkvb, stream);
+                mark("attn qkv");
+                attn_step(qkvb, kv_layer(s), pos, opt.max_ctx, part, attn, stream, 1, true);
+                mark("attn step");
+                step_o_proj(L.o_proj, attn, x, next, stream);
+                mark("attn o_proj");
+                break;
+            case Kind::moe:
+                step_moe_start(L.router, L.sh_up, L.norm, x, xn, rlog, shh, sync, s, step_ahead(L.sh_down), stream);
+                mark("moe start");
+                step_moe_up(rlog, L.bias, gpu_slot + s * kExperts, pool, xn, L.sh_down, shh, hh, sho, sel, sync, s, stream);
+                mark("moe up");
+                step_moe_down(pool, hh, sho, sel, x, sync, s, next, stream);
+                mark("moe down");
+                break;
+            }
+            if (drafter) drafter->tap(l, x, 1, stream, true);
+            if (trace) cudaMemcpyAsync(trace + static_cast<size_t>(l) * kHidden, x, kHidden * 4, cudaMemcpyDeviceToDevice, stream);
+        }
+        step_head(lm_head, norm_f, x, logits, sync, stream);
+        mark("head");
+        sample_next(logits, kVocab, sparams, ids, pos, prompt_end, dev(sout), stream);
+        mark("sample");
+    }
+
+    // The same for r rows, the last token and its drafts (rows.cu), 2 to 8 of them. With stages (profiling) a clock stamp
+    // behind every kernel: they then run one after another.
+    void enqueue_rows_chain(int r, std::vector<const char*>* stages) {
+        constexpr size_t kLayerLog = static_cast<size_t>(kStepLog) * kStepLogRow;
+        auto mark = [&](const char* what) {
+            if (!stages || stages->size() >= kMaxStamps) return;
+            stamp(vstamps + stages->size(), stream);
+            stages->push_back(what);
+        };
+        const RowSync rs{rsync_mem};
+        const RowSel sel{v_ids, v_wts, v_units, v_n};
+        mark("start");
+        rows_embed(dev(emb), dev(vin), ids, pos, prompt_end, r, x, stream);
+        mark("embed");
+        for (int l = 0; l < kLayers; ++l) {
+            const Layer& L = layers[l];
+            const int s = layer_slot(l);
+            switch (layer_kind(l)) {
+            case Kind::mamba:
+                rows_in_proj(L.in_proj, L.norm, L.mw, r, x, xn, conv + static_cast<size_t>(s) * kMConv * 3,
+                             craw + static_cast<size_t>(s) * kMaxRows * kMConv, zx, slog + s * kLayerLog, dev(step_in), rs, l, stream);
+                mark("mamba in_proj");
+                rows_ssm(L.mw, r, slog + s * kLayerLog, dev(step_in), ssm + static_cast<size_t>(s) * kMHeads * kMHeadDim * kMState,
+                         ym, rs, l, stream);
+                mark("mamba scan");
+                rows_out_proj(L.out_proj, L.mw, r, ym, zx, ymn, x, rs, l, stream);
+                mark("mamba out_proj");
+                break;
+            case Kind::attn:
+                rows_qkv(L.qkv, L.norm, r, x, xn, qkvb, rs, l, stream);
+                mark("attn qkv");
+                attn_step(qkvb, kv_layer(s), pos, opt.max_ctx, part, attn, stream, r, true);
+                mark("attn step");
+                rows_o_proj(L.o_proj, r, attn, ymn, x, rs, l, stream);
+                mark("attn o_proj");
+                break;
+            case Kind::moe:
+                rows_moe_start(L.router, L.sh_up, L.norm, r, x, xn, rlog, shh, rs, l, stream);
+                mark("moe start");
+                rows_moe_up(rlog, L.bias, gpu_slot + s * kExperts, pool, r, xn, L.sh_down, shh, v_hh, sho, sel, rs, l, stream);
+                if (stages) cudaMemcpyAsync(vstamps + kMaxStamps + s, v_n, 4, cudaMemcpyDeviceToDevice, stream);
+                mark("moe up");
+                rows_moe_down(pool, r, v_hh, sho, sel, x, rs, l, stream);
+                mark("moe down");
+                break;
+            }
+            if (drafter) {
+                drafter->tap(l, x, r, stream, true);
+                mark("drafter's taps");
+            }
+        }
+        rows_head(lm_head, norm_f, r, x, xn, logits, rs, stream);
+        mark("head");
+        sample_rows(logits, kVocab, r, sparams, ids, pos, prompt_end, dev(sout), stream);
+        verify_accept(dev(vin), dev(sout), r, ids, pos, prompt_end, sparams, nullptr, stream, rs.tick());
+        mark("sample");
+    }
+#endif
+
     // One decode step's launches, for the graph capture or (prof set) for profiling.
     void enqueue(Prof* prof, float* trace = nullptr) {
+#ifdef NIBBLER_N1X
+        if (chain) return enqueue_chain(prof, trace);
+#endif
         auto mark = [&](const char* what) { if (prof) prof->mark(what); };
         MoeJob* djob = cores ? dev(job) : nullptr;
         MoeDone* ddone = cores ? dev(done) : nullptr;
@@ -1184,6 +1503,7 @@ struct Model::Impl {
                 }
                 break;
             }
+            if (drafter) drafter->tap(l, x, 1, stream);
             if (trace) cudaMemcpyAsync(trace + static_cast<size_t>(l) * kHidden, x, kHidden * 4, cudaMemcpyDeviceToDevice, stream);
         }
         if (hpending) cudaStreamWaitEvent(stream, hjoin, 0);   // a capture ends with every branch joined
@@ -1381,20 +1701,46 @@ struct Model::Impl {
         return out + std::format(" (fewest GPU experts in a layer: {})\n", minhot);
     }
 
+    // The bytes a stage of profile() moves per token (weights and states; 0: not a stage of large reads, or the share
+    // of the experts the GPU held is not known). The bound a stage is compared with is the N1X's 272 GB/s.
+    double stage_bytes(std::string_view what) const {
+        const double exp_up = kMoeLayers * 6.0 * kExpertUpBytes, exp_down = kMoeLayers * 6.0 * kExpertDownBytes;
+        const double shared = kMoeLayers * static_cast<double>(r8_bytes(kSharedInter, kHidden));   // up or down
+        const double router_b = kMoeLayers * 2.0 * kExperts * kHidden;
+        if (what == "mamba in_proj") return kMambaLayers * static_cast<double>(r8_bytes(kMInProj, kHidden));
+        // the states read, and written: every token, or by the chain every kStepLog-th
+        if (what == "mamba step") return kMambaLayers * (chain ? 4.0 + 4.0 / kStepLog : 8.0) * kMInner * kMState;
+        if (what == "mamba out_proj") return kMambaLayers * static_cast<double>(r8_bytes(kHidden, kMInner));
+        if (what == "attn qkv") return kAttnLayers * static_cast<double>(r8_bytes(kQKV, kHidden));
+        if (what == "attn o_proj") return kAttnLayers * static_cast<double>(r8_bytes(kHidden, kQDim));
+        if (what == "head") return static_cast<double>(r8_bytes(kVocab, kHidden));
+        if (what == "moe router") return router_b;
+        if (what == "moe start") return router_b + shared;
+        if (kHasCorePool) return 0;
+        // the shared expert: its up beside the router and its down beside the experts' up, or (the old step) both beside
+        // the experts, on a branch
+        if (what == "moe up") return exp_up + shared;
+        if (what == "moe down") return exp_down + (chain ? 0 : shared);
+        return 0;
+    }
+
     Result<std::string> profile(int tokens) {
         if (std::getenv("NIBBLER_MOE_BENCH")) return moe_bench();
         Prof prof{stream};
         std::vector<std::pair<std::string, double>> sum;   // label -> ms over all tokens
         double total = 0;
-        // NIBBLER_PROF_GRAPH=1: the step with its events captured as one graph, so the stages are timed as the decode
-        // graph runs them (no launch gaps between them)
+        // The step with its events captured as one graph, so the stages are timed as the decode graph runs them (no
+        // launch gaps between them); NIBBLER_PROF_GRAPH=0: launched one by one. An event between two kernels ends the
+        // overlap of a PDL chain (step.cu): the stages add up to more than the step takes (lab/ktrace shows the overlap).
         cudaGraphExec_t pg = nullptr;
         // NIBBLER_PROF_REPLAY=1 (with NIBBLER_PROF_NOSWAP): the GPU experts each token chose, replayed afterwards as the
         // MoE products alone: do the chosen lists cost in isolation what they cost inside the step?
         const bool replay = std::getenv("NIBBLER_PROF_REPLAY") != nullptr;
         std::vector<uint8_t> rec;
-        if (std::getenv("NIBBLER_PROF_GRAPH")) {
+        const char* pgraph = std::getenv("NIBBLER_PROF_GRAPH");
+        if (!pgraph || std::strcmp(pgraph, "0")) {
             cudaGraph_t g;
+            prof.captured = true;
             CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
             enqueue(&prof);
             CK(cudaStreamEndCapture(stream, &g));
@@ -1404,6 +1750,9 @@ struct Model::Impl {
         for (int t = 0; t < tokens; ++t) {
             if (!pg) prof.used = 0;
             wake_cores();
+#ifdef NIBBLER_N1X
+            if (chain) plan_step();
+#endif
             if (pg) {
                 if (!std::getenv("NIBBLER_PROF_NOSWAP")) swap_tick();   // NOSWAP: the placement decode left, no trades
                 CK(cudaGraphLaunch(pg, stream));
@@ -1411,12 +1760,13 @@ struct Model::Impl {
                 enqueue(&prof);
             }
             CK(cudaStreamSynchronize(stream));
+            CK(prof.err);
             if (replay && route_last) rec.insert(rec.end(), route_last, route_last + kMoeLayers * kTopK);
             if (pg) route_rows = route_last ? 1 : 0;
             ++position;
             for (size_t i = 1; i < prof.used; ++i) {
                 float ms = 0;
-                cudaEventElapsedTime(&ms, prof.ev[i - 1], prof.ev[i]);
+                CK(cudaEventElapsedTime(&ms, prof.ev[i - 1], prof.ev[i]));
                 total += ms;
                 auto it = std::find_if(sum.begin(), sum.end(), [&](const auto& p) { return p.first == prof.label[i]; });
                 if (it == sum.end()) sum.push_back({prof.label[i], ms});
@@ -1485,8 +1835,13 @@ struct Model::Impl {
         }
         std::stable_sort(sum.begin(), sum.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
         std::string out = rout + std::format("profile over {} tokens: {:.2f} ms per token (GPU time between stages)\n", tokens, total / tokens);
-        for (const auto& [what, ms] : sum)
-            out += std::format("  {:<18} {:7.3f} ms  {:5.1f} %\n", what, ms / tokens, ms / total * 100);
+        out += "  stage                 a token    share     bytes   rate      at 272 GB/s\n";
+        for (const auto& [what, ms] : sum) {
+            out += std::format("  {:<18} {:7.3f} ms  {:5.1f} %", what, ms / tokens, ms / total * 100);
+            if (const double b = stage_bytes(what); b > 0)
+                out += std::format("  {:6.1f} MB  {:3.0f} GB/s  {:6.3f} ms", b * 1e-6, b * tokens / ms * 1e-6, b / 272e6);
+            out += "\n";
+        }
         for (auto e : prof.ev) cudaEventDestroy(e);
         if (pg) cudaGraphExecDestroy(pg);
         return out;
@@ -1551,6 +1906,7 @@ struct Model::Impl {
                 break;
             }
             }
+            if (drafter) drafter->tap(l, x, r, stream);
         }
         rmsnorm(x, norm_f, xn, r, stream);
         gemv_r8(lm_head, xn, kHidden, logits, kVocab, r, Epi::store, stream);
@@ -1558,19 +1914,208 @@ struct Model::Impl {
             sample_next(logits + static_cast<size_t>(t) * kVocab, kVocab, sparams, ids, pos, prompt_end, dev(sout + t), stream);
     }
 
+    // The same on a machine with every expert on the GPU, from verify.h's kernels: up to 8 rows the plain step's numbers
+    // bit for bit, up to kVerifyRows rows, no copy of the Mamba states (they stay before this step; its rows wait in zk
+    // and bk), and the kept rows counted on the GPU.
+    void enqueue_verify(int r, std::vector<const char*>* stages) {
+#ifdef NIBBLER_N1X
+        if (chain && r >= 2 && r <= kMaxRows) return enqueue_rows_chain(r, stages);
+#endif
+        // profiling: the stage that ends here (the shared expert's branch then runs on the step's own path)
+        auto mark = [&](const char* what) {
+            if (!stages || stages->size() >= kMaxStamps) return;
+            stamp(vstamps + stages->size(), stream);
+            stages->push_back(what);
+        };
+        cudaStream_t ss = stages ? stream : hstream;   // the shared expert's branch
+        const bool wide = r > kMaxRows;   // on the tensor cores, x split for them first
+        auto split = [&](const float* from, int k, const SplitX& to, cudaStream_t st) {
+            if (wide) split_rows(from, k, k, r, to, st);
+        };
+        auto product = [&](const R8& w, const float* from, const SplitX& sx, float* y, int ldy, Epi epi, cudaStream_t st,
+                           const VerifyCtl* ctl = nullptr) {
+            if (wide) split_gemm(w, sx, r, y, ldy, epi, st, ctl, kVerifyRows);
+            else gemv_rows(w, from, y, ldy, r, epi, st, ctl, kVerifyRows);
+        };
+        mark("start");
+        verify_begin(dev(vin), ids, pos, prompt_end, stream);
+        embed(dev(emb), ids, pos, x, r, stream);
+        mark("embed");
+        for (int l = 0; l < kLayers; ++l) {
+            const Layer& L = layers[l];
+            const int s = layer_slot(l);
+            rmsnorm(x, L.norm, xn, r, stream);
+            split(xn, kHidden, xs_a, stream);
+            mark("norm");
+            switch (layer_kind(l)) {
+            case Kind::mamba: {
+                float* z = zk + static_cast<size_t>(s) * 2 * kVerifyRows * kMInProj;
+                float* b = bk + static_cast<size_t>(s) * 2 * kVerifyRows * kMConv;
+                product(L.in_proj, xn, xs_a, z, kMInProj, Epi::store, stream, vctl);
+                mark("mamba in_proj");
+                verify_conv(L.mw, z, r, conv + static_cast<size_t>(s) * kMConv * 3, b, vctl, stream);
+                mark("mamba conv");
+                verify_scan(L.mw, z, b, r, ssm + static_cast<size_t>(s) * kMHeads * kMHeadDim * kMState, ym, vctl, stream);
+                mark("mamba scan");
+                verify_gated_norm(L.mw, z, ym, r, ymn, vctl, stream);
+                mark("mamba gated norm");
+                split(ymn, kMInner, xs_a, stream);
+                product(L.out_proj, ymn, xs_a, x, kHidden, Epi::add, stream);
+                mark("mamba out_proj");
+                break;
+            }
+            case Kind::attn:
+                product(L.qkv, xn, xs_a, qkvb, kQKV, Epi::store, stream);
+                mark("attn qkv");
+                if (wide) attn_rows(qkvb, kv_layer(s), pos, r, v_part, attn, stream);
+                else attn_step(qkvb, kv_layer(s), pos, opt.max_ctx, part, attn, stream, r);
+                mark("attn step");
+                split(attn, kQDim, xs_a, stream);
+                product(L.o_proj, attn, xs_a, x, kHidden, Epi::add, stream);
+                mark("attn o_proj");
+                break;
+            case Kind::moe:
+                if (!stages) {
+                    cudaEventRecord(sfork, stream);
+                    cudaStreamWaitEvent(hstream, sfork, 0);
+                }
+                product(L.sh_up, xn, xs_a, shh, kSharedInter, Epi::relu2, ss);
+                split(shh, kSharedInter, xs_b, ss);
+                product(L.sh_down, shh, xs_b, sho, kHidden, Epi::store, ss);
+                if (!stages) cudaEventRecord(sjoin, hstream);
+                mark("moe shared");
+                router_many(L.router, xn, r, rlog, stream);
+                mark("moe router");
+                topk_rows(rlog, L.bias, r, v_ids, v_wts, v_counts, stream);
+                moe_items(v_ids, r, wide ? kSplitItemRows : kItemRows, gpu_slot + s * kExperts, v_items, v_n, stream);
+                if (stages) cudaMemcpyAsync(vstamps + kMaxStamps + s, v_n, 4, cudaMemcpyDeviceToDevice, stream);
+                mark("moe choice");
+                if (wide) split_up_items(hot_up, v_items, v_n, xs_a, v_hh, stream);
+                else moe_up_items(hot_up, v_items, v_n, xn, v_hh, stream);
+                mark("moe up");
+                if (wide) {
+                    split_rows(v_hh, kInter, kInter, r * kTopK, xs_h, stream);
+                    split_down_items(hot_down, v_items, v_n, xs_h, v_yexp, stream);
+                } else {
+                    moe_down_items(hot_down, v_items, v_n, v_hh, v_yexp, stream);
+                }
+                mark("moe down");
+                if (!stages) cudaStreamWaitEvent(stream, sjoin, 0);
+                moe_combine_items(x, sho, v_yexp, v_wts, r, stream);
+                mark("moe combine");
+                break;
+            }
+            if (drafter) {
+                drafter->tap(l, x, r, stream);
+                mark("drafter's taps");
+            }
+        }
+        rmsnorm(x, norm_f, xn, r, stream);
+        mark("norm");
+        split(xn, kHidden, xs_a, stream);
+        product(lm_head, xn, xs_a, logits, kVocab, Epi::store, stream);
+        mark("head");
+        sample_rows(logits, kVocab, r, sparams, ids, pos, prompt_end, dev(sout), stream);
+        verify_accept(dev(vin), dev(sout), r, ids, pos, prompt_end, sparams, vctl, stream);
+        mark("sample");
+    }
+
+    void enqueue_commit() {
+        for (int l = 0; l < kLayers; ++l) {
+            if (layer_kind(l) != Kind::mamba) continue;
+            const int s = layer_slot(l);
+            const float* z = zk + static_cast<size_t>(s) * 2 * kVerifyRows * kMInProj;
+            float* b = bk + static_cast<size_t>(s) * 2 * kVerifyRows * kMConv;
+            verify_conv(layers[l].mw, z, 0, conv + static_cast<size_t>(s) * kMConv * 3, b, vctl, stream);
+            verify_scan(layers[l].mw, z, b, 0, ssm + static_cast<size_t>(s) * kMHeads * kMHeadDim * kMState, ym, vctl, stream);
+        }
+        verify_committed(vctl, stream);
+    }
+
+    // The rows the last verify step kept into the Mamba states, for everything that reads the states but a verify step.
+    Result<void> commit() {
+        if constexpr (kRowSteps) {
+            if (!pending) return {};
+            FP4_TRY(slot_graph(cgraph, cgraph_slot, [&] { enqueue_commit(); }));
+            if (!cgraph) {
+                CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+                enqueue_commit();
+                cudaGraph_t g = nullptr;
+                CK(cudaStreamEndCapture(stream, &g));
+                CK(cudaGraphInstantiate(&cgraph, g, 0));
+                cudaGraphDestroy(g);
+            }
+            CK(cudaGraphLaunch(cgraph, stream));
+            pending = false;
+        }
+        return {};
+    }
+
     Result<cudaGraphExec_t> verify_graph(int r) {
-        if (vgraph[r]) return vgraph[r];
+        cudaGraphExec_t& ge = vprof ? vpgraph[r] : vgraph[r];
+        if (ge) {
+            if (vprof && vpgraph_slot[r] != slot_used) vstage[r].clear();
+            FP4_TRY(slot_graph(ge, (vprof ? vpgraph_slot : vgraph_slot)[r], [&] { enqueue_verify(r, vprof ? &vstage[r] : nullptr); }));
+            return ge;
+        }
+        (vprof ? vpgraph_slot : vgraph_slot)[r] = slot_used;
+        if (vprof && !vstamps) CK(cudaMalloc(&vstamps, (kMaxStamps + kMoeLayers) * 8));   // and the expert reads of each layer
         CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-        enqueue_rows(r);
+        if constexpr (kRowSteps) enqueue_verify(r, vprof ? &vstage[r] : nullptr);
+        else enqueue_rows(r);
         cudaGraph_t g = nullptr;
         CK(cudaStreamEndCapture(stream, &g));
-        CK(cudaGraphInstantiate(&vgraph[r], g, 0));
+        CK(cudaGraphInstantiate(&ge, g, 0));
         cudaGraphDestroy(g);
-        return vgraph[r];
+        return ge;
+    }
+
+    // Adds the stamps of the verify step of r rows that just finished to its table.
+    Result<void> read_stamps(int r, double host_ms) {
+        const auto& st = vstage[r];
+        std::vector<uint64_t> t(st.size());
+        CK(cudaMemcpy(t.data(), vstamps, t.size() * 8, cudaMemcpyDeviceToHost));
+        for (size_t i = 1; i < t.size(); ++i) {
+            const double ms = static_cast<double>(t[i] - t[i - 1]) * 1e-6;
+            auto& v = vsum[r];
+            auto it = std::find_if(v.begin(), v.end(), [&](const auto& p) { return p.first == st[i]; });
+            if (it == v.end()) v.push_back({st[i], ms});
+            else it->second += ms;
+            vgpu_ms[r] += ms;
+        }
+        if constexpr (kRowSteps) {
+            uint64_t reads[kMoeLayers];
+            CK(cudaMemcpy(reads, vstamps + kMaxStamps, sizeof reads, cudaMemcpyDeviceToHost));
+            for (const uint64_t n : reads) vreads[r] += static_cast<uint32_t>(n);
+        }
+        vhost_ms[r] += host_ms;
+        ++vsteps[r];
+        return {};
     }
 #endif
 
+    // The chain's waiting tokens into the Mamba states (forget: the states are about to be replaced), before anything but
+    // the chain reads them. A step launched without plan_step() afterwards stores its states.
+    Result<void> settle(bool forget = false) {
+#ifdef NIBBLER_N1X
+        if ((pend > 0 || raw > 0) && !forget) {
+            MambaW w[kMambaLayers];
+            for (int l = 0; l < kLayers; ++l)
+                if (layer_kind(l) == Kind::mamba) w[layer_slot(l)] = layers[l].mw;
+            step_settle(w, slog, craw, StepIn{pend, 1, first, raw}, conv, ssm, stream);
+            CK(cudaGetLastError());
+        }
+        pend = raw = first = alone = 0;
+        *step_in = {0, 1, 0, 0};
+#endif
+        (void)forget;
+        return {};
+    }
+
     Result<void> build_graph() {
+        if (graph) cudaGraphExecDestroy(graph);
+        graph = nullptr;
+        graph_slot = slot_used;
         CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
         enqueue(nullptr);
         cudaGraph_t g = nullptr;
@@ -1580,12 +2125,109 @@ struct Model::Impl {
         return {};
     }
 
+    // ---- several sequences
+    uint64_t id_stride() const { return static_cast<uint64_t>(opt.max_ctx) + 16; }
+
+    // A graph of the path for one sequence before it runs: made for another slot, its nodes get this one's addresses.
+    template <class F>
+    Result<void> slot_graph(cudaGraphExec_t& ge, int& bound, F&& launches) {
+        if constexpr (kRowSteps) {
+            if (!ge || bound == slot_used) return {};
+            FP4_TRY(SlotBatch::capture(stream, ge, launches));
+            bound = slot_used;
+        }
+        return {};
+    }
+
+    Result<void> build_batch() {
+        slot0.ids = ids, slot0.conv = conv, slot0.ssm = ssm;
+        slot0.kc = kc, slot0.vc = vc, slot0.k8 = k8, slot0.v8 = v8, slot0.ks = ks, slot0.vs = vs;
+        BatchCtx c;
+        c.stream = stream, c.side = hstream, c.fork = sfork, c.join = sjoin;
+        c.layers = layers, c.norm_f = norm_f, c.lm_head = lm_head, c.emb = dev(emb);
+        c.hot_up = hot_up, c.hot_down = hot_down, c.gpu_slot = gpu_slot;
+        c.x = x, c.xn = xn, c.ym = ym, c.ymn = ymn, c.qkv = qkvb, c.attn = attn, c.part = part, c.v_part = v_part;
+        c.rlog = rlog, c.shh = shh, c.sho = sho, c.logits = logits;
+        c.v_ids = v_ids, c.v_counts = v_counts, c.v_n = v_n, c.v_wts = v_wts, c.v_hh = v_hh, c.v_yexp = v_yexp;
+#ifdef NIBBLER_N1X
+        c.pool = pool;
+#endif
+        c.units = v_units, c.sync = batch_sync, c.log = batch_log, c.raw = batch_raw, c.zs = zx;
+        CK(cudaMemset(batch_sync, 0, kRowSyncWords * 4));
+        CK(cudaMemset(batch_sync, 0xff, 4));
+        c.v_items = v_items, c.xs_a = xs_a, c.xs_b = xs_b, c.xs_h = xs_h, c.zk = zk, c.bk = bk;
+        c.tab = batch_tab, c.sout = sout, c.conv = conv, c.ssm = ssm, c.kv = kv_layer(0), c.ids = ids;
+        c.max_ctx = opt.max_ctx, c.id_stride = static_cast<int>(id_stride()), c.slots = opt.slots;
+        if (drafter) c.taps = drafter->cells();
+        auto b = SlotBatch::create(c);
+        if (!b) return fail_with("the batched step", b.error());
+        slot_batch = b->release();
+        for (auto& q : slot_batch->seq) q.sample = greedy();
+        return {};
+    }
+
+    // The sequence in use as the host's record of it: what the graphs keep on the GPU is read back.
+    Result<void> put_away() {
+        if constexpr (kRowSteps) {
+            if (slot_used < 0) return {};
+            FP4_TRY(settle());   // the plain steps' log is one for all slots: empty before another one steps
+            FP4_TRY(commit());
+            SlotBatch::Seq& q = slot_batch->seq[slot_used];
+            q.position = position;
+            q.settled();
+            CK(cudaMemcpyAsync(&q.next, ids + position, 4, cudaMemcpyDeviceToHost, stream));
+            CK(cudaMemcpyAsync(&q.sample, sparams, sizeof q.sample, cudaMemcpyDeviceToHost, stream));
+            CK(cudaStreamSynchronize(stream));
+            slot_used = -1;
+        }
+        return {};
+    }
+
+    Result<void> use(int slot) {
+        if (slot < 0 || slot >= opt.slots) return fail("slot {} of {}", slot, opt.slots);
+        if (slot == slot_used) return {};
+        if constexpr (kRowSteps) {
+            FP4_TRY(put_away());
+            FP4_TRY(slot_batch->commit());
+            const size_t s = static_cast<size_t>(slot), at = s * kAttnLayers * opt.max_ctx;
+            ids = const_cast<int*>(slot0.ids) + s * id_stride();
+            conv = slot0.conv + s * (kConvStateBytes / 4);
+            ssm = slot0.ssm + s * (kSsmStateBytes / 4);
+            if (opt.kv8) k8 = slot0.k8 + at * kKVDim, v8 = slot0.v8 + at * kKVDim, ks = slot0.ks + at * 4, vs = slot0.vs + at * 4;
+            else kc = slot0.kc + at * kKVDim, vc = slot0.vc + at * kKVDim;
+            if (drafter) drafter->use(slot);
+#ifdef FP4_NH_PREFILL
+            if (runner) {
+                PrefillCtx p;
+                p.ids = ids, p.conv = conv, p.ssm = ssm;
+                p.kc = kc, p.vc = vc, p.k8 = k8, p.v8 = v8, p.ks = ks, p.vs = vs;
+                runner->point(p);
+            }
+#endif
+            const SlotBatch::Seq& q = slot_batch->seq[slot];
+            position = q.position;
+            CK(cudaMemcpyAsync(ids + position, &q.next, 4, cudaMemcpyHostToDevice, stream));
+            CK(cudaMemcpyAsync(prompt_end, &position, 4, cudaMemcpyHostToDevice, stream));
+            CK(cudaMemcpyAsync(sparams, &q.sample, sizeof q.sample, cudaMemcpyHostToDevice, stream));
+            set_pos(pos, position, stream);
+            CK(cudaStreamSynchronize(stream));
+            slot_used = slot;
+        }
+        return {};
+    }
+
     Result<void> reset() {
+        FP4_TRY(settle(true));
         CK(cudaMemsetAsync(conv, 0, static_cast<size_t>(kMambaLayers) * kMConv * 3 * 4, stream));
         CK(cudaMemsetAsync(ssm, 0, static_cast<size_t>(kMambaLayers) * kMHeads * kMHeadDim * kMState * 4, stream));
         set_pos(pos, 0, stream);
         CK(cudaStreamSynchronize(stream));
         position = 0;
+        if (drafter) drafter->reset();
+        if constexpr (kRowSteps) {
+            CK(cudaMemsetAsync(vctl, 0, sizeof(VerifyCtl), stream));
+            pending = false;
+        }
         return {};
     }
 };
@@ -1598,6 +2240,7 @@ StateSnapshot& StateSnapshot::operator=(StateSnapshot&& o) noexcept {
         if (host_) cudaFreeHost(host_);
         host_ = o.host_;
         position = o.position;
+        draw = o.draw;
         o.host_ = nullptr;
         o.position = -1;
     }
@@ -1605,28 +2248,102 @@ StateSnapshot& StateSnapshot::operator=(StateSnapshot&& o) noexcept {
 }
 
 namespace {
+constexpr uint64_t kLogitsBytes = kVocab * 4ull;
 }  // namespace
+
+uint64_t StateSnapshot::bytes() {
+    constexpr uint64_t kPiece = 2ull << 20;   // the driver pins whole pieces of 2 MiB: the plan counts what is taken
+    return (kConvStateBytes + kSsmStateBytes + kLogitsBytes + kPiece - 1) / kPiece * kPiece;
+}
 
 Result<void> Model::save(StateSnapshot& snap) {
     Impl& m = *impl_;
-    if (!snap.host_) CK(cudaHostAlloc(reinterpret_cast<void**>(&snap.host_), kConvStateBytes + kSsmStateBytes, cudaHostAllocDefault));
+    FP4_TRY(m.settle());
+    FP4_TRY(m.commit());
+    if (!snap.host_) CK(cudaHostAlloc(reinterpret_cast<void**>(&snap.host_), StateSnapshot::bytes(), cudaHostAllocDefault));
     CK(cudaMemcpyAsync(snap.host_, m.conv, kConvStateBytes, cudaMemcpyDeviceToHost, m.stream));
     CK(cudaMemcpyAsync(snap.host_ + kConvStateBytes, m.ssm, kSsmStateBytes, cudaMemcpyDeviceToHost, m.stream));
+    CK(cudaMemcpyAsync(snap.host_ + kConvStateBytes + kSsmStateBytes, m.logits + static_cast<size_t>(m.logits_row) * kVocab,
+                       kLogitsBytes, cudaMemcpyDeviceToHost, m.stream));
     CK(cudaStreamSynchronize(m.stream));
     snap.position = m.position;
+    snap.draw = m.prompt_draw;
     return {};
 }
 
 Result<void> Model::restore(const StateSnapshot& snap) {
     Impl& m = *impl_;
     if (!snap.host_ || snap.position < 0) return fail("restore from an empty snapshot");
+    FP4_TRY(m.settle(true));
+    FP4_TRY(m.commit());   // so that nothing waits any more
     CK(cudaMemcpyAsync(m.conv, snap.host_, kConvStateBytes, cudaMemcpyHostToDevice, m.stream));
     CK(cudaMemcpyAsync(m.ssm, snap.host_ + kConvStateBytes, kSsmStateBytes, cudaMemcpyHostToDevice, m.stream));
     set_pos(m.pos, snap.position, m.stream);
     CK(cudaStreamSynchronize(m.stream));
     m.position = snap.position;
+    if (m.drafter) m.drafter->restore(snap.position);
     return {};
 }
+
+Result<int> Model::choose_again(const StateSnapshot& snap, SampleParams p) {
+    Impl& m = *impl_;
+    if (!snap.host_ || snap.position < 1 || snap.position != m.position) return fail("choose_again without its snapshot");
+    p.step = snap.draw;
+    FP4_TRY(m.set_sampling(p));
+    CK(cudaMemcpyAsync(m.logits, snap.host_ + kConvStateBytes + kSsmStateBytes, kLogitsBytes, cudaMemcpyHostToDevice, m.stream));
+    CK(cudaMemcpyAsync(m.prompt_end, &m.position, 4, cudaMemcpyHostToDevice, m.stream));
+    set_pos(m.pos, m.position - 1, m.stream);   // the sampler moves it on, as after a prompt's last row
+    sample_next(m.logits, kVocab, m.sparams, m.ids, m.pos, m.prompt_end, m.dev(m.sout), m.stream);
+    CK(cudaStreamSynchronize(m.stream));
+    m.logits_row = 0;
+    m.route_rows = 0;
+    return m.sout->token;
+}
+
+Result<void> Model::put_ids(int p0, std::span<const int32_t> ids) {
+    Impl& m = *impl_;
+    if (p0 < 0 || p0 + static_cast<int64_t>(ids.size()) > m.opt.max_ctx) return fail("put_ids: {} from {}", ids.size(), p0);
+    CK(cudaMemcpy(m.ids + p0, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
+    if (m.drafter) m.drafter->forget(p0 + static_cast<int>(ids.size()));
+    return {};
+}
+
+Result<void> Model::kv_save(int p0, int p1, uint8_t* host, bool wait) {
+    Impl& m = *impl_;
+    if (p0 < 0 || p1 < p0 || p1 > m.opt.max_ctx) return fail("kv_save: positions {} to {}", p0, p1);
+    const size_t n = static_cast<size_t>(p1 - p0);
+    for (const Impl::KvPart& a : m.kv_parts())
+        for (int l = 0; l < kAttnLayers; ++l, host += n * a.row)
+            CK(cudaMemcpyAsync(host, a.gpu + (static_cast<size_t>(l) * m.opt.max_ctx + p0) * a.row, n * a.row,
+                               cudaMemcpyDeviceToHost, m.stream));
+    if (wait) CK(cudaStreamSynchronize(m.stream));
+    return {};
+}
+
+Result<void> Model::kv_load(int p0, int p1, const uint8_t* host, bool wait) {
+    Impl& m = *impl_;
+    if (p0 < 0 || p1 < p0 || p1 > m.opt.max_ctx) return fail("kv_load: positions {} to {}", p0, p1);
+    const size_t n = static_cast<size_t>(p1 - p0);
+    for (const Impl::KvPart& a : m.kv_parts())
+        for (int l = 0; l < kAttnLayers; ++l, host += n * a.row)
+            CK(cudaMemcpyAsync(a.gpu + (static_cast<size_t>(l) * m.opt.max_ctx + p0) * a.row, host, n * a.row,
+                               cudaMemcpyHostToDevice, m.stream));
+    if (wait) CK(cudaStreamSynchronize(m.stream));
+    return {};
+}
+
+Result<void> Model::wait_copies() {
+    CK(cudaStreamSynchronize(impl_->stream));
+    return {};
+}
+
+Result<MemoryUse> Model::plan(const ModelOptions& opt, uint64_t free_bytes) {
+    Model m;
+    m.impl_->opt = opt;
+    FP4_TRY(m.impl_->load(&free_bytes));
+    return m.impl_->mem;
+}
+const MemoryUse& Model::memory() const { return impl_->mem; }
 
 Model::Model() : impl_(new Impl) {}
 Model::~Model() = default;
@@ -1639,9 +2356,90 @@ Result<std::unique_ptr<Model>> Model::load(const ModelOptions& opt) {
     return m;
 }
 
+int Model::slots() const { return impl_->opt.slots; }
+Result<void> Model::use(int slot) { return impl_->use(slot); }
+
+Result<void> Model::batch(std::span<BatchPart> parts) {
+    if constexpr (kRowSteps) {
+        Impl& m = *impl_;
+        if (!m.slot_batch) return fail("a batched step of a model with one slot");
+        FP4_TRY(m.put_away());
+        for (size_t i = 0; i < parts.size(); ++i) {
+            const BatchPart& p = parts[i];
+            if (p.slot < 0 || p.slot >= m.opt.slots) return fail("slot {} of {}", p.slot, m.opt.slots);
+            for (size_t j = 0; j < i; ++j)
+                if (parts[j].slot == p.slot) return fail("slot {} twice in a step", p.slot);
+            const int at = m.slot_batch->seq[p.slot].position;
+            if (at < 1) return fail("slot {} has no sequence", p.slot);
+            if (at + static_cast<int>(p.drafts.size()) + 2 >= m.opt.max_ctx) return fail("the context is full");
+        }
+        FP4_TRY(m.slot_batch->step(parts));
+        for (const BatchPart& p : parts) {
+            if (!m.drafter) break;
+            m.drafter->use(p.slot);
+            FP4_TRY(m.drafter->keep_up(m.slot_batch->seq[p.slot].position));
+        }
+        return {};
+    } else {
+        (void)parts;
+        return fail("this build writes one sequence at a time");
+    }
+}
+const SampleOut& Model::batch_sample(int row) const { return impl_->sout[row]; }
+Result<void> Model::batch_logits(int row, std::vector<float>& out) {
+    out.resize(kVocab);
+    CK(cudaMemcpy(out.data(), impl_->logits + static_cast<size_t>(row) * kVocab, kVocab * 4ull, cudaMemcpyDeviceToHost));
+    return {};
+}
+Result<void> Model::set_next(int slot, int token) {
+    if (slot == impl_->slot_used) return set_next(token);
+    if constexpr (kRowSteps) impl_->slot_batch->seq[slot].next = token;
+    return {};
+}
+
+Result<void> Model::copy_from(int slot, int n) {
+    Impl& m = *impl_;
+    if (m.slot_used < 0 || slot < 0 || slot >= m.opt.slots || slot == m.slot_used || n < 0 || n > m.opt.max_ctx)
+        return fail("copy_from slot {}, {} positions", slot, n);
+    const auto by = static_cast<ptrdiff_t>(slot - m.slot_used);
+    for (const Impl::KvPart& a : m.kv_parts())
+        for (int l = 0; l < kAttnLayers; ++l) {
+            uint8_t* to = a.gpu + static_cast<size_t>(l) * m.opt.max_ctx * a.row;
+            const uint8_t* from = to + by * static_cast<ptrdiff_t>(static_cast<size_t>(kAttnLayers) * m.opt.max_ctx * a.row);
+            CK(cudaMemcpyAsync(to, from, static_cast<size_t>(n) * a.row, cudaMemcpyDeviceToDevice, m.stream));
+        }
+    CK(cudaMemcpyAsync(m.ids, m.ids + by * static_cast<ptrdiff_t>(m.id_stride()), static_cast<size_t>(n) * 4, cudaMemcpyDeviceToDevice, m.stream));
+    if (m.drafter) FP4_TRY(m.drafter->copy_from(slot, n));
+    CK(cudaStreamSynchronize(m.stream));
+    return {};
+}
+
 const LoadReport& Model::report() const { return impl_->rep; }
 Result<void> Model::reset() { return impl_->reset(); }
+Result<void> Model::use_chain(bool on) {
+#ifdef NIBBLER_N1X
+    Impl& m = *impl_;
+    FP4_TRY(m.settle());
+    FP4_TRY(m.commit());
+    CK(cudaStreamSynchronize(m.stream));
+    if (m.chain != on)   // captured anew at their next use
+        for (auto* graphs : {m.vgraph, m.vpgraph})
+            for (int r = 2; r <= kMaxRows; ++r)
+                if (cudaGraphExec_t& g = graphs[r]; g) cudaGraphExecDestroy(g), g = nullptr;
+    m.chain = on;
+    return m.build_graph();
+#else
+    if (on) return fail("the chain step is the N1X's");
+    return {};
+#endif
+}
+
 int Model::position() const { return impl_->position; }
+int Model::position(int slot) const {
+    if constexpr (kRowSteps)
+        if (slot != impl_->slot_used) return impl_->slot_batch->seq[slot].position;
+    return impl_->position;
+}
 double Model::cpu_busy_seconds() const { return impl_->cpu ? impl_->cpu->busy_seconds() : 0.0; }
 uint64_t Model::cpu_jobs() const { return impl_->cpu ? impl_->cpu->jobs_served() : 0; }
 std::string Model::cpu_report() const { return impl_->cpu ? impl_->cpu->report() : std::string(); }
@@ -1679,11 +2477,15 @@ void Model::hint_stats(uint64_t& jobs, uint64_t& guessed, uint64_t& needed, uint
     jobs = h.jobs, guessed = h.guessed, needed = h.needed, hit = h.hit;
 }
 
-Result<int> Model::prefill(std::span<const int32_t> ids) {
+Result<int> Model::prefill(std::span<const int32_t> ids, [[maybe_unused]] int more) {
     Impl& m = *impl_;
     if (ids.empty()) return fail("empty prompt");
     if (m.position + static_cast<int>(ids.size()) + 1 >= m.opt.max_ctx) return fail("the prompt does not fit the context");
+    FP4_TRY(m.settle());
+    FP4_TRY(m.commit());
     m.route_rows = 0;   // a prompt's choices are not decode's
+    m.logits_row = 0;
+    m.prompt_draw = static_cast<uint32_t>(ids.size() - 1);   // the short ways below draw once a row
 #ifdef FP4_NH_PREFILL
     const bool path = m.runner && static_cast<int>(ids.size()) >= m.opt.prefill_min;
     if (path) m.drop_lent();   // the prompt path's memory is its own again
@@ -1694,7 +2496,10 @@ Result<int> Model::prefill(std::span<const int32_t> ids) {
     CK(cudaMemcpyAsync(m.prompt_end, &end, 4, cudaMemcpyHostToDevice, m.stream));
 #ifdef FP4_NH_PREFILL
     if (path) {
+        m.prompt_draw = 0;
+        if (m.drafter) FP4_TRY(m.drafter->prompt_begin(m.position, end, more));
         FP4_TRY(m.runner->run(m.position, static_cast<int>(ids.size()), m.last_x));   // synchronises its stream
+        if (m.drafter) m.drafter->prompt_end();
         m.lend_open = m.n_lend > 0;
         // the head on the last row, then the next id as the decode step leaves it (ids[end], *pos = end)
         set_pos(m.pos, end - 1, m.stream);
@@ -1710,23 +2515,53 @@ Result<int> Model::prefill(std::span<const int32_t> ids) {
     // Short prompts: the verify graphs, up to 8 rows a launch with the cold experts on the cores (the prompt path
     // streams every cold expert over PCIe once per chunk, about a second whatever the length). Inside the prompt the
     // sampler keeps the prompt's ids; the last row's choice is the next token.
-    if (m.runner && m.opt.verify_graph && m.runner->state_copy()) {
+    if (m.runner && m.opt.verify_graph && (kRowSteps || m.runner->state_copy())) {
         m.wake_cores();
+        if constexpr (kRowSteps) m.vin->k = 0, m.vin->sure = kVerifyRows, m.pending = true;
         int last_rows = 0;
+#ifdef NIBBLER_N1X
+        if (m.chain) m.pending = false;
+#endif
         for (int at = m.position; at < end; at += kMaxRows) {
             last_rows = std::min(kMaxRows, end - at);
+#ifdef NIBBLER_N1X
+            if (m.chain) {   // the host's word to a step is written while none runs
+                CK(cudaStreamSynchronize(m.stream));
+                cudaGraphExec_t g = nullptr;
+                if (last_rows == 1) {
+                    FP4_TRY(m.slot_graph(m.graph, m.graph_slot, [&] { m.enqueue(nullptr); }));
+                    g = m.graph;
+                    m.plan_step();
+                } else {
+                    auto v = m.verify_graph(last_rows);
+                    if (!v) return std::unexpected(v.error());
+                    g = *v;
+                    m.plan_rows(last_rows);
+                    m.keep_rows(last_rows);
+                }
+                CK(cudaGraphLaunch(g, m.stream));
+                if (m.drafter) FP4_TRY(m.drafter->keep_up(at + last_rows));
+                continue;
+            }
+#endif
             auto g = m.verify_graph(last_rows);
             if (!g) return std::unexpected(g.error());
             CK(cudaGraphLaunch(*g, m.stream));
+            if (m.drafter) FP4_TRY(m.drafter->keep_up(at + last_rows));   // its cells hold fewer rows than such a prompt may have
         }
         CK(cudaStreamSynchronize(m.stream));
         m.position = end;
         if (last_rows > 1) m.sout[0] = m.sout[last_rows - 1];   // last_sample() reads element 0
+        m.logits_row = last_rows - 1;
         return m.sout->token;
     }
 #endif
     m.wake_cores();
-    for (size_t i = 0; i < ids.size(); ++i) CK(cudaGraphLaunch(m.graph, m.stream));
+    FP4_TRY(m.slot_graph(m.graph, m.graph_slot, [&] { m.enqueue(nullptr); }));
+    for (size_t i = 0; i < ids.size(); ++i) {
+        CK(cudaGraphLaunch(m.graph, m.stream));
+        if (m.drafter) FP4_TRY(m.drafter->keep_up(m.position + static_cast<int>(i) + 1));
+    }
     CK(cudaStreamSynchronize(m.stream));
     m.position = end;
     return m.sout->token;
@@ -1735,12 +2570,19 @@ Result<int> Model::prefill(std::span<const int32_t> ids) {
 Result<int> Model::step() {
     Impl& m = *impl_;
     if (m.position + 2 >= m.opt.max_ctx) return fail("the context is full");
+    FP4_TRY(m.commit());
     m.swap_tick();
     m.wake_cores();
+    FP4_TRY(m.slot_graph(m.graph, m.graph_slot, [&] { m.enqueue(nullptr); }));
+#ifdef NIBBLER_N1X
+    if (m.chain) m.plan_step();
+#endif
     CK(cudaGraphLaunch(m.graph, m.stream));
     CK(cudaStreamSynchronize(m.stream));
     m.route_rows = m.route_last ? 1 : 0;
+    m.logits_row = 0;
     ++m.position;
+    if (m.drafter) FP4_TRY(m.drafter->keep_up(m.position));
     return m.sout->token;
 }
 
@@ -1749,9 +2591,41 @@ Result<void> Model::verify(std::span<const int32_t> drafts, std::vector<int32_t>
     const int k = static_cast<int>(drafts.size());
 #ifdef FP4_NH_PREFILL
     if (!m.runner) return fail("verify needs the prompt path");
-    if (k < 1 || k >= kMaxRows) return fail("verify {} drafts (1 .. {})", k, kMaxRows - 1);
+    if (k < 1 || k >= max_draft_rows()) return fail("verify {} drafts (1 .. {})", k, max_draft_rows() - 1);
     if (m.position + k + 2 >= m.opt.max_ctx) return fail("the context is full");
+#ifdef NIBBLER_N1X
+    const bool rows = m.chain && k + 1 <= kMaxRows;   // rows.cu's chain takes the waiting tokens itself, but not verify.cu's
+#else
+    const bool rows = false;
+#endif
+    if (rows) FP4_TRY(m.commit());
+    else FP4_TRY(m.settle());
     const int p = m.position;   // ids[p] is the token returned last, not yet through the layers; *pos == p
+    if constexpr (kRowSteps) {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto g = m.verify_graph(k + 1);
+        if (!g) return std::unexpected(g.error());
+        m.vin->k = k;
+        std::copy(drafts.begin(), drafts.end(), m.vin->drafts);
+#ifdef NIBBLER_N1X
+        if (rows) m.plan_rows(k + 1);
+#endif
+        CK(cudaGraphLaunch(*g, m.stream));
+        CK(cudaStreamSynchronize(m.stream));
+        m.pending = !rows;
+        if (m.vprof)
+            FP4_TRY(m.read_stamps(k + 1, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()));
+        int a = 0;   // as verify_accept counted them
+        while (a < k && m.sout[a].token == drafts[a]) out.push_back(drafts[a++]);
+        out.push_back(m.sout[a].token);
+#ifdef NIBBLER_N1X
+        if (rows) m.keep_rows(a + 1);
+#endif
+        m.position = p + a + 1;
+        m.logits_row = a;
+        if (m.drafter) FP4_TRY(m.drafter->keep_up(m.position));
+        return {};
+    }
     CK(cudaMemcpyAsync(m.ids + p + 1, drafts.data(), static_cast<size_t>(k) * 4, cudaMemcpyHostToDevice, m.stream));
     const int end = p + k + 1;   // rows 0 .. k-1 predict positions whose ids are the drafts: the sampler keeps them
     CK(cudaMemcpyAsync(m.prompt_end, &end, 4, cudaMemcpyHostToDevice, m.stream));
@@ -1787,11 +2661,32 @@ Result<void> Model::verify(std::span<const int32_t> drafts, std::vector<int32_t>
         CK(cudaStreamSynchronize(m.stream));
     }
     m.position = p + a + 1;
+    m.logits_row = a;
+    if (m.drafter) FP4_TRY(m.drafter->keep_up(m.position));
     return {};
 #else
     (void)out;
     return fail("verify {} drafts: built without the prompt path", k);
 #endif
+}
+
+bool Model::has_drafter() const { return impl_->drafter != nullptr; }
+Result<void> Model::draft([[maybe_unused]] std::span<const int> slots, [[maybe_unused]] std::span<df::Out> out) {
+    if constexpr (kRowSteps) {
+        Impl& m = *impl_;
+        if (!m.drafter || !m.slot_batch) return fail("no draft model for several slots");
+        FP4_TRY(m.put_away());
+        DFlash::Ask asks[kMaxSlots];
+        if (slots.size() > std::size(asks)) return fail("drafts for {} slots", slots.size());
+        for (size_t i = 0; i < slots.size(); ++i) asks[i] = {slots[i], m.slot_batch->seq[slots[i]].position, m.slot_batch->seq[slots[i]].next};
+        return m.drafter->draft_many(std::span<const DFlash::Ask>(asks, slots.size()), out);
+    } else {
+        return fail("this build writes one sequence at a time");
+    }
+}
+Result<const df::Out*> Model::draft() {
+    if (!impl_->drafter) return fail("no draft model is loaded");
+    return impl_->drafter->draft(impl_->position);
 }
 
 Result<void> Model::set_sampling(const SampleParams& p) { return impl_->set_sampling(p); }
@@ -1807,8 +2702,29 @@ void Model::verify_stats(int& calls, double& run_s, double& wait_s) const {
 #endif
 }
 
+void Model::profile_verify(bool on) { impl_->vprof = on; }
+
+std::string Model::verify_profile() const {
+    const Impl& m = *impl_;
+    std::string out;
+    for (int r = 1; r <= kVerifyRows; ++r) {
+        const int n = m.vsteps[r];
+        if (n == 0) continue;
+        out += std::format("verify steps of {} rows, {} of them: {:.2f} ms on the GPU between the stamps, {:.2f} ms on the host "
+                           "from the call to the answer\n", r, n, m.vgpu_ms[r] / n, m.vhost_ms[r] / n);
+        for (const auto& [what, ms] : m.vsum[r])
+            out += std::format("  {:<18} {:7.3f} ms  {:5.1f} %\n", what, ms / n, 100.0 * ms / m.vgpu_ms[r]);
+        if (m.vreads[r])
+            out += std::format("  {:.1f} experts read a layer, {:.2f} GB in all\n",
+                               static_cast<double>(m.vreads[r]) / n / kMoeLayers,
+                               static_cast<double>(m.vreads[r]) / n * (kExpertUpBytes + kExpertDownBytes) * 1e-9);
+    }
+    return out;
+}
+
 Result<std::string> Model::profile(int tokens) {
     if (impl_->position + tokens + 2 >= impl_->opt.max_ctx) return fail("the context is full");
+    FP4_TRY(impl_->commit());
     return impl_->profile(tokens);
 }
 
@@ -1876,9 +2792,10 @@ Result<void> Model::taps(std::span<const int32_t> ids, std::span<const int> laye
     return {};
 }
 
-Result<void> Model::logits(std::vector<float>& out) {
+Result<void> Model::logits(std::vector<float>& out, int row) {
     out.resize(kVocab);
-    CK(cudaMemcpy(out.data(), impl_->logits, kVocab * 4ull, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(out.data(), impl_->logits + static_cast<size_t>(row >= 0 ? row : impl_->logits_row) * kVocab, kVocab * 4ull,
+                  cudaMemcpyDeviceToHost));
     return {};
 }
 

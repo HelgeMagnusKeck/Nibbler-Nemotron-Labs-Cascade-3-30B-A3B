@@ -161,14 +161,14 @@ void test_oracle() {
     {   // tokens
         Grammar g;
         std::string err;
-        expect(g.load("root ::= \"a\" <[248046]>\n", err), "token grammar loads");
+        expect(g.load("root ::= \"a\" <[11]>\n", err), "token grammar loads");
         std::vector<int32_t> in = symbols("a");
         expect(!g.match(in) && g.prefix(in), "token pending");
-        in.push_back(grammar::oracle::kToken + 248046);
+        in.push_back(grammar::oracle::kToken + 11);
         expect(g.match(in), "token matches");
-        in.back() = grammar::oracle::kToken + 248045;
+        in.back() = grammar::oracle::kToken + 10;
         expect(!g.match(in), "other token refused");
-        expect(!g.match(symbols("a<[248046]>")), "token text is not the token");
+        expect(!g.match(symbols("a<[11]>")), "token text is not the token");
     }
     const char* bad[] = {
         "root ::= a\na ::= a \"x\" | \"y\"\n",       // left recursion
@@ -299,11 +299,11 @@ void test_corpus(const std::string& repo, std::vector<SizeRow>& sizes) {
         }
         // the same schema as a whole answer
         std::string whole;
-        expect(grammar::response_format_gbnf(&schema, {strict}, 248046, whole, err), name + ": response_format: " + err);
+        expect(grammar::response_format_gbnf(&schema, {strict}, 11, whole, err), name + ": response_format: " + err);
         Grammar w;
         if (w.load(whole, err) && e["valid"].size() > 0) {
             std::vector<int32_t> in = symbols(" \n" + dump(e["valid"][0], 2) + "\n");
-            in.push_back(grammar::oracle::kToken + 248046);
+            in.push_back(grammar::oracle::kToken + 11);
             expect(w.match(in), name + ": response_format refuses a valid answer");
         }
         sizes.push_back(row);
@@ -806,14 +806,14 @@ void test_strict() {
     expect(accepts(ga, "[1, {\"a\": null}, \"\\u00e9\", -0.5e-3, true]") && !accepts(ga, "[1,]") && !accepts(ga, "'a'"),
            "any_json_rules matches JSON");
     std::string whole;
-    expect(grammar::response_format_gbnf(nullptr, {}, 248046, whole, err), "response_format json_object: " + err);
+    expect(grammar::response_format_gbnf(nullptr, {}, 11, whole, err), "response_format json_object: " + err);
     Grammar gw;
     if (gw.load(whole, err)) {
         std::vector<int32_t> in = symbols("\n{\"a\": [1, 2]}\n");
-        in.push_back(grammar::oracle::kToken + 248046);
+        in.push_back(grammar::oracle::kToken + 11);
         expect(gw.match(in), "json_object answer");
         in = symbols("[1]");
-        in.push_back(grammar::oracle::kToken + 248046);
+        in.push_back(grammar::oracle::kToken + 11);
         expect(!gw.match(in), "json_object refuses an array");
     }
 }

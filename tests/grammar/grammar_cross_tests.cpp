@@ -2,7 +2,7 @@
 // two parts written apart, on the grammars the server writes: the response_format grammar of every schema in schemas/,
 // any JSON value and any object, and the tool grammars of tool_set.h. Paths of real token ids, picked from fill() or
 // tokenized from the oracle's own sentences: at every state the engine allows exactly the ids whose bytes keep the
-// text a viable prefix for the oracle (all 248,320 ids compared), and a path that reaches done() matches the oracle and
+// text a viable prefix for the oracle (all 131,072 ids compared), and a path that reaches done() matches the oracle and
 // holds to its schema (schema_check.h), or for tool calls is read back by chat::Parser with arguments valid by the
 // strict tools' schemas. Then what each grammar costs: writing, compiling, the Program's bytes, fill times (README.md's
 // targets: compile < 100 ms, fill median < 50 us, p99 < 0.5 ms; misses are reported, not failed).
@@ -49,7 +49,7 @@ using grammar::kMaskWords;
 using grammar::kVocab;
 using grammar::oracle::kToken;
 
-constexpr int32_t kOpen = 248058, kEnd = 248046;
+constexpr int32_t kOpen = 14, kEnd = 11;
 constexpr int kMaxSteps = 400;   // tokens per path at most
 
 // A tool whose strings carry the guard against </parameter> and </function> (README.md "Tool calls"): a pattern with
@@ -188,11 +188,11 @@ void oracle_walk(const chat::TokenIndex& index, std::span<const int32_t> pos, si
     }
 }
 
-// The oracle's mask after the chart's text: base tokens through the walk, special tokens one by one.
+// The oracle's mask after the chart's text: byte tokens through the walk, special tokens one by one.
 void oracle_mask(const Env& env, grammar::oracle::Chart& chart, std::vector<uint32_t>& viable) {
     std::fill(viable.begin(), viable.end(), 0u);
     oracle_walk(*env.index, env.all, 0, chart, viable);
-    for (int32_t id = env.tok.base_tokens(); id < kVocab; ++id) {
+    for (int32_t id = 0; id < env.tok.special_count(); ++id) {
         if (chart.push(kToken + id)) viable[static_cast<size_t>(id) >> 5] |= 1u << (id & 31);
         chart.pop();
     }
@@ -201,7 +201,7 @@ void oracle_mask(const Env& env, grammar::oracle::Chart& chart, std::vector<uint
 bool has(const std::vector<uint32_t>& bits, int32_t id) { return (bits[static_cast<size_t>(id) >> 5] >> (id & 31)) & 1u; }
 
 void append_symbols(const text::Tokenizer& tok, int32_t id, std::vector<int32_t>& syms) {
-    if (id >= tok.base_tokens()) {
+    if (tok.is_special(id)) {
         syms.push_back(kToken + id);
         return;
     }
@@ -529,7 +529,7 @@ int main(int argc, char** argv) {
     env.closing_ids.assign(static_cast<size_t>(kMaskWords), 0u);
     for (int32_t id = 0; id < kVocab; ++id) {
         const std::string_view b = env.tok.token_bytes(id);
-        const bool special = id >= env.tok.base_tokens() && !b.empty();
+        const bool special = env.tok.is_special(id);
         if (special || (!b.empty() && b.size() <= 2)) env.short_ids[static_cast<size_t>(id) >> 5] |= 1u << (id & 31);
         if (special || b.find_first_of("\"{}[],:<>\n") != std::string_view::npos)
             env.closing_ids[static_cast<size_t>(id) >> 5] |= 1u << (id & 31);
@@ -572,13 +572,13 @@ int main(int argc, char** argv) {
         });
     }
     add("any JSON value", Case::json, [&](Case& c, std::string&) {
-        c.gbnf = "root ::= value <[248046]>\n";
+        c.gbnf = "root ::= value <[11]>\n";
         grammar::any_json_rules("value", false, c.gbnf);
         return true;
     });
     add("any JSON object", Case::json, [&](Case& c, std::string&) {
         c.object_only = true;
-        c.gbnf = "root ::= object <[248046]>\n";
+        c.gbnf = "root ::= object <[11]>\n";
         grammar::any_json_rules("object", true, c.gbnf);
         return true;
     });

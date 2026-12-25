@@ -25,6 +25,17 @@ void rmsnorm_rows_q8(const float* x, const float* w, int n, float* y32, __half* 
 // rmsnorm_rows_q8's q and sx with a warp per row (its sum in another order: inv may differ in the last bit), and
 // 1 / rms per row into inv if not null (router_rows_x). For prompt chunks; verify steps keep rmsnorm_rows_q8.
 void rmsnorm_rows_q8w(const float* x, const float* w, int n, uint8_t* q, float* sx, float* inv, cudaStream_t s);
+#ifdef NIBBLER_N1X
+// The same rows, and gated_norm_rows' below, in the N1X's 4-bit form (gemm_n4.h: q [n][k], sc [n][n4_scales(k)]).
+void rmsnorm_rows_n4(const float* x, const float* w, int n, uint8_t* q, uint8_t* sc, cudaStream_t s, int terms = 2);
+// rmsnorm_rows_n4 and the router on the rows it holds: logits as router_rows_x writes them.
+void rmsnorm_router_rows_n4(const float* x, const float* w, const uint16_t* router, int n, uint8_t* q, uint8_t* sc, float* logits,
+                            cudaStream_t s, int terms = 2);
+// mamba_conv_rows and mamba_ssd_rows in one: the same y, states, B and C; the x part of xbc holds only y.
+void mamba_conv_ssd_rows(const MambaW& w, const __half* zx, const float* dt, int ldt, int n, float* conv_state, __half* xbc,
+                         float* ssm_state, cudaStream_t s);
+void gated_norm_rows_n4(const MambaW& w, const __half* zx, const __half* xbc, int n, uint8_t* q, uint8_t* sc, cudaStream_t s);
+#endif
 
 // Mamba-2 over n rows. zx: the in_proj output [n][10304] fp32 (z | xBC | dt).
 // xbc[t] = silu(causal conv of xBC with the 3 inputs before the chunk from conv_state); conv_state then holds the
@@ -69,6 +80,25 @@ void assign_rows(const int* ids, int n, const int* offsets, int* gather, int* in
 void combine_rows(float* x, const int* inv, const float* wts, int n, const float* out, int c0, int c1, cudaStream_t s);
 // The same from fp16 outputs (the FP8 form's down product: half the bytes written and read again).
 void combine_rows(float* x, const int* inv, const float* wts, int n, const __half* out, int c0, int c1, cudaStream_t s);
+#ifdef NIBBLER_N1X
+// The last combine of a MoE layer together with the next layer's norm: x[t] += the shared expert's output y[t] and the
+// experts' as in combine_rows_n4 (all in the N4 form, scales as e5 bytes), then rmsnorm_rows_n4 of that row into q, sc
+// (two terms). x is read once for the three.
+struct CombineNorm {
+    float* x;
+    const int* inv;
+    const float* wts;
+    const uint8_t *out, *outs;
+    int c0, c1;
+    const uint8_t *y, *ys;
+    const float* w;   // the next layer's norm weight
+    uint8_t *q, *sc;
+};
+void combine_norm_rows_n4(const CombineNorm& p, int n, cudaStream_t s);
+// combine_rows from outputs in the N4 form (gemm_n4.h gemm_r8_grouped_n4_out).
+void combine_rows_n4(float* x, const int* inv, const float* wts, int n, const uint8_t* out, const uint8_t* outs, int c0, int c1,
+                     cudaStream_t s);
+#endif
 
 // The cores' job for n <= kMaxRows rows (a verify step): per row the experts of its top 6 the GPU does not hold
 // (gpu_slot < 0, the layer's table) with their weights, and xn as int8 per 16 as moe_select writes row 0; then

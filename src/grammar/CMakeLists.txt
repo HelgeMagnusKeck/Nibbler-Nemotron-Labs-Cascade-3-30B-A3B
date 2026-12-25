@@ -1,4 +1,4 @@
-# The grammar component (structured output, README.md): GBNF compiled into token masks over Qwen4's vocabulary, JSON
+# The grammar component (structured output, README.md): GBNF compiled into token masks over Cascade-3's vocabulary, JSON
 # schemas and tool calls written as GBNF. Standard library only; the vocabulary comes from fp4_chat's TokenIndex.
 add_library(fp4_grammar STATIC
     gbnf.cpp

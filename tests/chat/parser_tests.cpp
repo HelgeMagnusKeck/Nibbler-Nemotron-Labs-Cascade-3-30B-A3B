@@ -96,8 +96,8 @@ bool invariants(const Reply& r, std::string& why) {
             why = "streamed pieces " + c.streamed + " do not say " + c.args;
             return false;
         }
-        if (!c.complete && !c.raw.starts_with("<tool_call>")) {
-            why = "a cut call without its raw text";
+        if (!c.raw.starts_with("<tool_call>")) {   // every call, complete or cut, carries the model's text of it
+            why = std::string(c.complete ? "a" : "a cut") + " call without its raw text";
             return false;
         }
     }
@@ -484,9 +484,161 @@ void test_parser(const text::Tokenizer& tok) {
         v.push_back(tok.special_id("<|im_end|>"));
         const Reply r = run(p.thinking(), v);
         expect(ok && p.tool_choice == ToolChoice::required && p.forced_tool.empty() &&
-                   opening == "<tool_call>\n<function" && r.calls.size() == 1 && r.calls[0].name == "bash" &&
+                   opening == "\n<tool_call>\n<function" && r.calls.size() == 1 && r.calls[0].name == "bash" &&
                    r.calls[0].args == R"({"cmd": "ls"})" && r.content.empty() && r.finish == "tool_calls",
                "forced call, required: %s", error.c_str());
+    }
+
+    // ---- calls to names the request does not offer (Unknown), and calls inside the thinking ----
+    int unknown_n = 0, unknown_ok = 0;
+    {
+        const auto run_u = [&](bool thinking, std::span<const ToolSpec> ts, Unknown u, const std::vector<TokenId>& v,
+                               bool think_calls = true) {
+            parser.reset(thinking, ts, u, think_calls);
+            Reply r;
+            feed(parser, v, r);
+            return r;
+        };
+        const auto names_of = [](const Reply& r) {
+            std::string s;
+            for (const auto& c : r.calls) s += (s.empty() ? "" : ",") + c.name;
+            return s;
+        };
+        const auto check_u = [&](bool ok, const char* what, const Reply& r) {
+            ++unknown_n;
+            unknown_ok += ok;
+            expect(ok, "unknown: %s: reasoning [%s] content [%s] calls [%s] finish %s", what, r.reasoning.c_str(),
+                   r.content.c_str(), names_of(r).c_str(), r.finish.c_str());
+        };
+        const std::span<const ToolSpec> none;
+        // a call to "terminal", its name in pieces and the ">" in a later token than the name's last letter
+        const std::vector<TokenId> split = ids().c("<tool_call>").t("\n<function=term").t("inal").t(">\n</function>\n")
+                                               .c("</tool_call>").c("<|im_end|>").v;
+        const std::string split_text = "<tool_call>\n<function=terminal>\n</function>\n</tool_call>";
+        for (int way = 0; way < 2; ++way) {
+            const std::vector<TokenId>& v = way ? bytewise(split) : split;
+            Reply r = run_u(false, tools.specs, Unknown::name_like, v);
+            check_u(names_of(r) == "terminal" && r.content.empty() && r.finish == "tool_calls",
+                    way ? "a name in pieces, name_like: a call (bytes)" : "a name in pieces, name_like: a call", r);
+            r = run_u(false, tools.specs, Unknown::text, v);
+            check_u(r.calls.empty() && r.content == split_text && r.finish == "stop",
+                    way ? "a name in pieces, text: the text (bytes)" : "a name in pieces, text: the text", r);
+            r = run_u(false, none, Unknown::text, v);
+            check_u(r.calls.empty() && r.content == split_text, way ? "no tools: the text (bytes)" : "no tools: the text", r);
+        }
+        // a complete call carries the model's text of it (Event::raw: an answer that cannot carry it as a call, a
+        // Messages tool_use whose input is no object, writes that), and so does one whose </tool_call> never came
+        {
+            const std::string written = "<tool_call>\n<function=bash>\n<parameter=n>\n42\n</parameter>\n</function>\n</tool_call>";
+            const std::vector<TokenId> v = ids().c("<tool_call>").t("\n<function=bash>\n<parameter=n>\n42\n</parameter>\n</function>\n")
+                                               .c("</tool_call>").c("<|im_end|>").v;
+            Reply r = run_u(false, tools.specs, Unknown::call, v);
+            const std::vector<TokenId> open_end(v.begin(), v.end() - 2);
+            Reply o = run_u(false, tools.specs, Unknown::call, open_end);
+            check_u(r.calls.size() == 1 && r.calls[0].complete && r.calls[0].raw == written && o.calls.size() == 1 &&
+                        o.calls[0].complete && o.calls[0].raw == written.substr(0, written.size() - 12),
+                    "a complete call's raw text, with and without its </tool_call>", r);
+        }
+        // names of 128 and 129 bytes: name_like takes the first as a call, the second is text; Unknown::call takes both
+        for (const size_t len : {size_t{128}, size_t{129}}) {
+            const std::string name(len, 'a');
+            const std::string text = "<tool_call>\n<function=" + name + ">\n</function>\n</tool_call>";
+            const std::vector<TokenId> v = ids().c("<tool_call>").t("\n<function=" + name + ">\n</function>\n").c("</tool_call>").v;
+            Reply r = run_u(false, tools.specs, Unknown::name_like, v);
+            const bool call = len <= 128;
+            check_u(call ? (names_of(r) == name && r.content.empty()) : (r.calls.empty() && r.content == text),
+                    len == 128 ? "a 128-byte name, name_like: a call" : "a 129-byte name, name_like: the text", r);
+            r = run_u(false, tools.specs, Unknown::call, v);
+            check_u(names_of(r) == name, len == 128 ? "a 128-byte name, Unknown::call: a call" : "a 129-byte name, Unknown::call: a call", r);
+            check_u(tool_name_like(name) == call, len == 128 ? "tool_name_like of 128 bytes" : "tool_name_like of 129 bytes", r);
+        }
+        // names beyond ASCII: an offered one is a call under every rule; one not offered is no function name (text
+        // under name_like), a call under Unknown::call; split inside its characters alike
+        {
+            const std::vector<TokenId> offered = ids().c("<tool_call>").t("\n<function=größe>\n<parameter=x>\nhi\n</parameter>\n</function>\n")
+                                                     .c("</tool_call>").v;
+            const std::vector<TokenId> other = ids().c("<tool_call>").t("\n<function=grüße>\n</function>\n").c("</tool_call>").v;
+            for (int way = 0; way < 2; ++way) {
+                Reply r = run_u(false, tools.specs, Unknown::text, way ? bytewise(offered) : offered);
+                check_u(names_of(r) == "größe" && r.calls[0].args == R"({"x": "hi"})",
+                        way ? "an offered non-ASCII name, text rule: a call (bytes)" : "an offered non-ASCII name, text rule: a call", r);
+                r = run_u(false, tools.specs, Unknown::name_like, way ? bytewise(other) : other);
+                check_u(r.calls.empty() && r.content == "<tool_call>\n<function=grüße>\n</function>\n</tool_call>",
+                        way ? "a non-ASCII name not offered, name_like: the text (bytes)" : "a non-ASCII name not offered, name_like: the text", r);
+                r = run_u(false, tools.specs, Unknown::call, way ? bytewise(other) : other);
+                check_u(names_of(r) == "grüße",
+                        way ? "a non-ASCII name not offered, Unknown::call: a call (bytes)" : "a non-ASCII name not offered, Unknown::call: a call", r);
+            }
+        }
+        // the newlines after a call that became text are text too (after a call they go)
+        {
+            const std::vector<TokenId> v = ids().t("See:\n").c("<tool_call>").t("\n<function=terminal>\n</function>\n")
+                                               .c("</tool_call>").t("\n\nAfter").c("<|im_end|>").v;
+            Reply r = run_u(false, tools.specs, Unknown::text, v);
+            check_u(r.calls.empty() && r.content == "See:\n" + split_text + "\n\nAfter", "newlines after a call that became text", r);
+            r = run_u(false, tools.specs, Unknown::call, v);
+            // the one before it too, as in "text, call, the newlines around it dropped, text" above: this model's
+            // template writes "\n" between the answer and a call (the Qwen server's parser keeps it: "See:\nAfter")
+            check_u(names_of(r) == "terminal" && r.content == "See:After", "newlines around a call go", r);
+        }
+        // in the thinking, with no tools and every unknown name text: a call is thinking text, and the reply counts as
+        // thinking at every token up to </think> (the server's thinking budget and reasoning_tokens follow it)
+        const auto thinking_flags = [&](std::span<const ToolSpec> ts, Unknown u, const std::vector<TokenId>& v, bool tc,
+                                        Reply& r) {
+            parser.reset(true, ts, u, tc);
+            std::vector<Event> ev;
+            bool always = true;
+            bool closed = false;
+            for (const TokenId id : v) {
+                if (id == tok.special_id("</think>")) closed = true;
+                if (!closed) always = always && parser.in_thinking();
+                parser.push(id, ev);
+                for (const Event& e : ev) {
+                    if (e.kind == EventKind::reasoning) r.reasoning += e.text;
+                    else if (e.kind == EventKind::content) r.content += e.text;
+                    else if (e.kind == EventKind::tool_start) r.calls.push_back({std::string(e.text), {}, {}, true, {}});
+                    else if (e.kind == EventKind::tool_end && !r.calls.empty()) r.calls.back().args = std::string(e.text);
+                }
+            }
+            return always;
+        };
+        {
+            const std::vector<TokenId> v = ids().t("Let me check.\n").c("<tool_call>").t(call_ls).c("</tool_call>")
+                                               .t("\nmore thoughts").c("</think>").t("Done").c("<|im_end|>").v;
+            for (int way = 0; way < 2; ++way) {
+                Reply r;
+                const bool always = thinking_flags(none, Unknown::text, way ? bytewise(v) : v, true, r);
+                check_u(always && r.calls.empty() && r.content == "Done" &&
+                            r.reasoning == "Let me check.\n<tool_call>" + call_ls + "</tool_call>\nmore thoughts",
+                        way ? "no tools, a call in the thinking: thinking text, still thinking (bytes)"
+                            : "no tools, a call in the thinking: thinking text, still thinking", r);
+            }
+            // a request whose call must come after the thinking (think_calls false): the same with tools offered
+            Reply r;
+            const bool always = thinking_flags(tools.specs, Unknown::call, v, false, r);
+            check_u(always && r.calls.empty() && r.content == "Done" && r.reasoning.find("<tool_call>\n<function=bash>") != std::string::npos,
+                    "think_calls false: a call in the thinking is thinking text", r);
+            // ... while by default it is a call that ends the thinking (Qwen's own rule)
+            Reply d = run_u(true, tools.specs, Unknown::call, v);
+            check_u(names_of(d) == "bash" && d.reasoning == "Let me check.\nmore thoughts", "think_calls true: a call in the thinking", d);
+        }
+        // malformed calls in the thinking: no ">" before </think>, a name that is no function name; both are thinking
+        // text, the reply stays in the thinking and </think> still ends it
+        {
+            const std::vector<TokenId> open_name = ids().t("Plan\n").c("<tool_call>").t("\n<function=bash").c("</think>")
+                                                       .t("Answer").c("<|im_end|>").v;
+            Reply r;
+            bool always = thinking_flags(tools.specs, Unknown::call, open_name, true, r);
+            check_u(always && r.calls.empty() && r.reasoning == "Plan\n<tool_call>\n<function=bash" && r.content == "Answer",
+                    "a call in the thinking without its name's \">\" before </think>", r);
+            const std::vector<TokenId> prose = ids().t("Plan\n").c("<tool_call>").t("\n<function=I should list the folder>\nhm\n")
+                                                   .c("</tool_call>").t("\nok").c("</think>").t("Answer").c("<|im_end|>").v;
+            r = Reply{};
+            always = thinking_flags(tools.specs, Unknown::name_like, prose, true, r);
+            check_u(always && r.calls.empty() && r.content == "Answer" &&
+                        r.reasoning == "Plan\n<tool_call>\n<function=I should list the folder>\nhm\n</tool_call>\nok",
+                    "a call in the thinking whose name is no function name", r);
+        }
     }
 
     // ---- random token streams ----
@@ -528,9 +680,10 @@ void test_parser(const text::Tokenizer& tok) {
         streams_ok += ok;
         expect(ok, "random stream %d: %s", n, why.c_str());
     }
-    std::printf("parser: round trips %d/%d, the same replies cut differently %d/%d, hand-made replies %d/%d, random "
-                "streams %d/%d (%zu bytes in, %zu out); %.2f s\n",
-                trips_ok, trips, splits_ok, splits, hand_ok, hand, streams_ok, streams, in_bytes, out_bytes, now_s() - t0);
+    std::printf("parser: round trips %d/%d, the same replies cut differently %d/%d, hand-made replies %d/%d, unknown "
+                "names and calls in the thinking %d/%d, random streams %d/%d (%zu bytes in, %zu out); %.2f s\n",
+                trips_ok, trips, splits_ok, splits, hand_ok, hand, unknown_ok, unknown_n, streams_ok, streams, in_bytes,
+                out_bytes, now_s() - t0);
 }
 
 }  // namespace fp4::chat::test

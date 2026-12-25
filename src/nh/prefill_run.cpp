@@ -8,6 +8,8 @@
 // not fit) and slots/2 streamed experts, so the
 // copy stream fills the other half of the ring while a batch computes. Streamed experts are copied in one fixed order
 // for the whole chunk; a slot is reused only after the batch that read it recorded its event.
+// On the N1X every expert is in GPU memory: a chunk has 16384 rows, a sub-chunk 8192, a layer's experts are one or two
+// batches, and where a sub-chunk is the whole chunk the last combine also normalises x for the next layer.
 #include "src/nh/prefill_run.h"
 
 #include <cuda_fp16.h>
@@ -23,9 +25,14 @@
 #include <vector>
 
 #include "src/nh/cpu_moe.h"
+#include "src/nh/dflash/dflash.h"
 #include "src/nh/fattn/fattn.h"
 #include "src/nh/gemm/gemm.h"
+#include "src/nh/machine.h"
 #include "src/nh/prefill.h"
+#ifdef NIBBLER_N1X
+#include "src/nh/gemm/gemm_n4.h"
+#endif
 
 namespace fp4::nh {
 
@@ -50,17 +57,133 @@ constexpr const char* kPhaseName[ph_count] = {"embed", "norm", "in_proj", "conv"
                                                "combine", "cores wait", "cores add"};
 constexpr int kMaxEvents = 1 << 15;
 
+// The form of a product's X where Sizes::f8 is on: codes [rows][k] and, per row, x_scales(k) bytes of scales. e4m3
+// with a scale per 128 inputs (gemm.h), on the N1X two 4-bit terms with a scale per 16 (gemm_n4.h), or one where the
+// caller says so (Sizes::moe4).
+#ifdef NIBBLER_N1X
+constexpr bool kN4 = true;
+constexpr bool kAttnF16 = true;   // attention on decoded K and V: the FP16 products cost no more than int8's here (fattn.cu)
+constexpr uint64_t x_scales(int k) { return static_cast<uint64_t>(n4_scales(k)); }
+void x_quant(const __half* in, int ldx, int r, int k, uint8_t* q, uint8_t* sx, cudaStream_t s) { n4_quant_rows(in, ldx, r, k, q, sx, s); }
+void x_norm(const float* x, const float* w, int r, uint8_t* q, uint8_t* sx, cudaStream_t s) { rmsnorm_rows_n4(x, w, r, q, sx, s); }
+void x_norm_router(const float* x, const float* w, const uint16_t* router, int r, uint8_t* q, uint8_t* sx, float*, float* logits,
+                   cudaStream_t s, int terms) {
+    rmsnorm_router_rows_n4(x, w, router, r, q, sx, logits, s, terms);
+}
+void x_conv_scan(const MambaW& w, const __half* z, const float* dt, int r, float* conv, __half* xbc, float* ssm, cudaStream_t s) {
+    mamba_conv_ssd_rows(w, z, dt, kMHeads, r, conv, xbc, ssm, s);
+}
+void x_gated(const MambaW& w, const __half* z, const __half* xbc, int r, uint8_t* q, uint8_t* sx, cudaStream_t s) {
+    gated_norm_rows_n4(w, z, xbc, r, q, sx, s);
+}
+void x_product(const R8& w, const uint8_t* q, const uint8_t* sx, int r, void* y, int ldy, GemmEpi epi, cudaStream_t s,
+               int terms = 2) {
+    gemm_r8_n4(w, q, sx, r, y, ldy, epi, s, terms);
+}
+void x_product_q(const R8& w, const uint8_t* q, const uint8_t* sx, int r, uint8_t* q_out, uint8_t* sx_out, cudaStream_t s,
+                 int terms) {
+    gemm_r8_n4_q(w, q, sx, r, q_out, sx_out, s, terms);
+}
+void x_split(const R8& w, const uint8_t* q, const uint8_t* sx, int r, __half* y, int ldy, int nsplit, float* y2, int ldy2, cudaStream_t s) {
+    gemm_r8_n4_split(w, q, sx, r, y, ldy, nsplit, y2, ldy2, s);
+}
+// The experts' outputs on their way to combine: kOutRow and kOutScales bytes a row, in the N4 form too
+constexpr uint64_t kOutRow = kHidden, kOutScales = x_scales(kHidden);
+void x_grouped_out(const GemmGroup* g, int n, int k, const int* tiles, int nt, const uint8_t* q, const uint8_t* sx, uint8_t* y,
+                   uint8_t* ys, cudaStream_t s, int terms) {
+    gemm_r8_grouped_n4_out(g, n, k, tiles, nt, q, sx, nullptr, y, ys, s, terms);
+}
+void x_combine(float* x, const int* inv, const float* wts, int m, const uint8_t* out, const uint8_t* outs, int c0, int c1, cudaStream_t s) {
+    combine_rows_n4(x, inv, wts, m, out, outs, c0, c1, s);
+}
+// The shared expert's output on its way to the last combine of the layer, which also does the next layer's norm
+void x_product_out(const R8& w, const uint8_t* q, const uint8_t* sx, int r, uint8_t* y, uint8_t* ys, cudaStream_t s, int terms) {
+    gemm_r8_n4_out(w, q, sx, r, y, ys, s, terms);
+}
+void x_combine_norm(float* x, const int* inv, const float* wts, int m, const uint8_t* out, const uint8_t* outs, int c0, int c1,
+                    const uint8_t* y, const uint8_t* ys, const float* w, uint8_t* q, uint8_t* sx, cudaStream_t s) {
+    combine_norm_rows_n4(CombineNorm{x, inv, wts, out, outs, c0, c1, y, ys, w, q, sx}, m, s);
+}
+void x_grouped_q(const GemmGroup* g, int n, int k, const int* tiles, int nt, const uint8_t* q, const uint8_t* sx, const int* gather,
+                 int rows, uint8_t* q_out, uint8_t* sx_out, cudaStream_t s, int terms) {
+    gemm_r8_grouped_n4_q(g, n, k, tiles, nt, q, sx, gather, rows, q_out, sx_out, s, terms);
+}
+// Attention in its 8-bit form (Sizes::attn4): positions p0 .. p1 - 1 of V brought into its form, in `v`, and the
+// attention of n rows from p0 on
+void x_attn_v(const uint8_t* v8, const uint16_t* vs, int max_ctx, int p0, int p1, uint8_t* v, cudaStream_t s) {
+    v4_decode_rows(v8, vs, p0, p1, v, reinterpret_cast<float*>(v + v4_bytes(max_ctx)), s);
+}
+void x_attn(const __half* qkv, const uint8_t* k8, const uint16_t* ks, const uint8_t* v, int max_ctx, int p0, int n, __half* out,
+            void* scratch, cudaStream_t s) {
+    attn_prefill_e4(qkv, kQKV, k8, ks, v, reinterpret_cast<const float*>(v + v4_bytes(max_ctx)), p0, n, out, kQDim, scratch, s);
+}
+#else
+constexpr bool kN4 = false;
+constexpr bool kAttnF16 = false;
+constexpr uint64_t x_scales(int k) { return static_cast<uint64_t>((k + 127) / 128) * 4; }
+float* fl(uint8_t* p) { return reinterpret_cast<float*>(p); }
+const float* fl(const uint8_t* p) { return reinterpret_cast<const float*>(p); }
+void x_quant(const __half* in, int ldx, int r, int k, uint8_t* q, uint8_t* sx, cudaStream_t s) { gemm_quant_x8(in, ldx, r, k, q, fl(sx), s); }
+void x_norm(const float* x, const float* w, int r, uint8_t* q, uint8_t* sx, cudaStream_t s) {
+    rmsnorm_rows_q8w(x, w, r, q, fl(sx), nullptr, s);
+}
+void x_norm_router(const float* x, const float* w, const uint16_t* router, int r, uint8_t* q, uint8_t* sx, float* rinv, float* logits,
+                   cudaStream_t s, int) {
+    rmsnorm_rows_q8w(x, w, r, q, fl(sx), rinv, s);
+    router_rows_x(router, x, rinv, w, r, logits, s);
+}
+void x_conv_scan(const MambaW& w, const __half* z, const float* dt, int r, float* conv, __half* xbc, float* ssm, cudaStream_t s) {
+    mamba_conv_rows(w, z, r, conv, xbc, s);
+    mamba_ssd_rows(w, dt, kMHeads, xbc, r, ssm, s);
+}
+void x_gated(const MambaW& w, const __half* z, const __half* xbc, int r, uint8_t* q, uint8_t* sx, cudaStream_t s) {
+    gated_norm_rows_q8(w, z, xbc, r, q, fl(sx), s);
+}
+void x_product(const R8& w, const uint8_t* q, const uint8_t* sx, int r, void* y, int ldy, GemmEpi epi, cudaStream_t s,
+               int = 2) {
+    gemm_r8_f8(w, q, fl(sx), r, y, ldy, epi, s);
+}
+void x_product_q(const R8& w, const uint8_t* q, const uint8_t* sx, int r, uint8_t* q_out, uint8_t* sx_out, cudaStream_t s, int) {
+    gemm_r8_f8_q(w, q, fl(sx), r, q_out, fl(sx_out), s);
+}
+void x_split(const R8& w, const uint8_t* q, const uint8_t* sx, int r, __half* y, int ldy, int nsplit, float* y2, int ldy2, cudaStream_t s) {
+    gemm_r8_f8_split(w, q, fl(sx), r, y, ldy, nsplit, y2, ldy2, s);
+}
+// fp16 outputs: half the bytes of fp32 written here and read again by combine_rows
+constexpr uint64_t kOutRow = kHidden * 2, kOutScales = 0;
+void x_grouped_out(const GemmGroup* g, int n, int k, const int* tiles, int nt, const uint8_t* q, const uint8_t* sx, uint8_t* y,
+                   uint8_t*, cudaStream_t s, int) {
+    gemm_r8_grouped_f8(g, n, k, tiles, nt, q, fl(sx), nullptr, y, n, GemmEpi::store_f16, s);
+}
+void x_combine(float* x, const int* inv, const float* wts, int m, const uint8_t* out, const uint8_t*, int c0, int c1, cudaStream_t s) {
+    combine_rows(x, inv, wts, m, reinterpret_cast<const __half*>(out), c0, c1, s);
+}
+void x_product_out(const R8&, const uint8_t*, const uint8_t*, int, uint8_t*, uint8_t*, cudaStream_t, int) {}   // the N1X's (fuse)
+void x_combine_norm(float*, const int*, const float*, int, const uint8_t*, const uint8_t*, int, int, const uint8_t*, const uint8_t*,
+                    const float*, uint8_t*, uint8_t*, cudaStream_t) {}
+void x_grouped_q(const GemmGroup* g, int n, int k, const int* tiles, int nt, const uint8_t* q, const uint8_t* sx, const int* gather,
+                 int, uint8_t* q_out, uint8_t* sx_out, cudaStream_t s, int) {
+    gemm_r8_grouped_f8_q(g, n, k, tiles, nt, q, fl(sx), gather, q_out, fl(sx_out), s);
+}
+void x_attn_v(const uint8_t*, const uint16_t*, int, int, int, uint8_t*, cudaStream_t) {}   // Sizes::attn4 is the N1X's
+void x_attn(const __half*, const uint8_t*, const uint16_t*, const uint8_t*, int, int, int, __half*, void*, cudaStream_t) {}
+#endif
+
 struct Layout {
     uint64_t x, xh, logits, ids6, wts6, inv, gather, cmap, counts, offsets, groups, tiles, u, staging, scratch, zx_keep, total;
     uint64_t rinv;   // 1 / rms per row of the MoE norm (rmsnorm_rows_q8w -> router_rows_x)
-    // the FP8 form's X (Sizes::f8): the MoE input of the whole chunk, a sub-chunk's dense input, a batch's down input
+    // the products' X (Sizes::f8): the MoE input of the whole chunk, a sub-chunk's dense input, a batch's down input
     uint64_t q8, sx8, q8s, sxs, q8r, sxr;
+    uint64_t sy, sys;   // the N1X: the shared expert's output of the chunk (x_product_out)
     // inside u (never live at the same time): Mamba zx | xbc | y16; attention qkv16 | att16; the router's xn; the
     // shared expert's sh16; a batch's rh16 | out32
     uint64_t u_xbc, u_y16, u_att16, u_out32, u_kvt;
-    int combine;   // batches whose fp16 outputs out32 holds (Sizes::combine_batches, more where u has room)
+    int combine;   // batches whose outputs (x_grouped_out) out32 holds (Sizes::combine_batches, more where u has room)
     uint64_t u_bytes;
 };
+
+// Attention reads K as the kv8 codes.
+bool k8_codes(const PrefillRunner::Sizes& sz) { return sz.kv8 && sz.k8 && sz.pv16 && !kAttnF16; }
 
 Layout layout(const PrefillRunner::Sizes& sz, int max_ctx) {
     const uint64_t m = static_cast<uint64_t>(sz.max_rows);
@@ -82,19 +205,21 @@ Layout layout(const PrefillRunner::Sizes& sz, int max_ctx) {
     l.offsets = take((kExperts + 1) * 4);
     l.groups = take(2 * kExperts * sizeof(GemmGroup));
     l.tiles = take(kMaxTileInts * 4);
-    l.u_xbc = al(q * kMInProj * 4);
-    l.u_y16 = l.u_xbc + al(q * kMConv * 4);
+    // With the N1X's X every sub-chunk but a verify step's few rows has z and xBC in fp16 (dt beside them in fp32).
+    const bool half = kN4 && sz.f8 && q >= 2 * kMaxRows;
+    l.u_xbc = half ? al(q * kMInProj * 2) + al(q * kMHeads * 4) : al(q * kMInProj * 4);
+    l.u_y16 = l.u_xbc + al(q * kMConv * (half ? 2 : 4));
     const uint64_t u_mamba = l.u_y16 + al(q * kMInner * 2);
     l.u_att16 = al(q * kQKV * 2);
     l.u_kvt = l.u_att16 + al(q * kQDim * 2);   // kv8: an attention layer's K (not with k8), V decoded (FP16 [max_ctx][256])
-    const int kvt = sz.kv8 ? (sz.k8 && sz.pv16 ? 1 : 2) : 0;
+    const int kvt = sz.kv8 ? (k8_codes(sz) ? 1 : 2) : 0;
     const uint64_t u_attn = l.u_kvt + kvt * al(static_cast<uint64_t>(max_ctx) * kKVDim * 2);
     // the FP8 form: rh16 and f32 outputs only for a verify step's rows (the batches write e4m3 and fp16)
     const uint64_t vr = static_cast<uint64_t>(kMaxRows) * kTopK;
     l.u_out32 = al((sz.f8 ? vr : r) * kInter * 2);
-    // the FP8 form: combine_batches batches of fp16 outputs, or as many as Mamba's or attention's part of u leaves
+    // the FP8 form: combine_batches batches of outputs (x_grouped_out), or as many as Mamba's or attention's part of u leaves
     // room for (attention's decoded V grows with max_ctx)
-    const uint64_t ob = r * kHidden * 2, u_dense = std::max(u_mamba, u_attn);
+    const uint64_t ob = r * (kOutRow + kOutScales), u_dense = std::max(u_mamba, u_attn);
     const uint64_t room = u_dense > l.u_out32 ? (u_dense - l.u_out32) / ob : 0;
     l.combine = sz.f8 ? static_cast<int>(std::max<uint64_t>(std::max(1, sz.combine_batches), room)) : 1;
     const uint64_t u_out = sz.f8 ? std::max(al(l.combine * ob), al(vr * kHidden * 4)) : al(r * kHidden * 4);
@@ -105,13 +230,15 @@ Layout layout(const PrefillRunner::Sizes& sz, int max_ctx) {
     l.scratch = take(attn_prefill_scratch(sz.sub_rows, max_ctx));
     l.zx_keep = take(static_cast<uint64_t>(kMambaLayers) * kMaxRows * kMInProj * 4);
     if (sz.f8) {
-        constexpr uint64_t kWide = std::max({kMInner, kQDim, kSharedInter});
+        constexpr int kWide = std::max({kMInner, kQDim, kSharedInter});
         l.q8 = take(m * kHidden);
-        l.sx8 = take(m * ((kHidden + 127) / 128) * 4);
+        l.sx8 = take(m * x_scales(kHidden));
         l.q8s = take(q * kWide);
-        l.sxs = take(q * ((kWide + 127) / 128) * 4);
+        l.sxs = take(q * x_scales(kWide));
         l.q8r = take(r * kInter);
-        l.sxr = take(r * ((kInter + 127) / 128) * 4);
+        l.sxr = take(r * x_scales(kInter));
+        l.sy = take(kN4 ? m * kHidden : 0);
+        l.sys = take(kN4 ? m * x_scales(kHidden) : 0);
     }
     l.total = at;
     return l;
@@ -163,41 +290,47 @@ struct PrefillRunner::Impl {
     float* rinv = nullptr;
     // The FP8 form's norms as a warp per row (rmsnorm_rows_q8w) and, in the MoE layers, the router reading x and
     // 1 / rms instead of the normalised rows (xn): NIBBLER_OLD_NORM=1 for the 896-thread kernel and xn (A B runs).
-    bool norm_w = std::getenv("NIBBLER_OLD_NORM") == nullptr;
+    // (These switches choose among forms the N1X's 4-bit X does not have: there they stay on.)
+    bool norm_w = kN4 || std::getenv("NIBBLER_OLD_NORM") == nullptr;
     int combine = 1;   // Layout::combine
     // The FP8 form's shared expert: sh_rows rows a pass (as many as u holds, up to the chunk), its up product writing
     // relu2 as the down product's e4m3 X (shq, shs). Before: sub-chunks of sub_rows, relu2_f16 and gemm_quant_x8.
     int sh_rows = 0;
     uint8_t* shq = nullptr;
-    float* shs = nullptr;
-    bool sh_sub = std::getenv("NIBBLER_SHARED_SUB") != nullptr;   // the sub-chunk form (A B runs)
+    uint8_t* shs = nullptr;
+    // The N1X: the shared expert's output waits here (N4 form) for the layer's last combine, which writes the next
+    // layer's normalised X too: x_ready is the layer whose X the chunk's q8 and sx8 hold.
+    uint8_t *sy = nullptr, *sys = nullptr;
+    int x_ready = -1;
+    bool sh_sub = !kN4 && std::getenv("NIBBLER_SHARED_SUB") != nullptr;   // the sub-chunk form (A B runs)
     __half *y16 = nullptr, *qkv16 = nullptr, *att16 = nullptr, *sh16 = nullptr, *rh16 = nullptr;
     __half *tk = nullptr, *tv = nullptr;   // kv8: the attention layer's K, V decoded (in the union region)
     GemmGroup* groups = nullptr;
     uint8_t* staging = nullptr;
     void* scratch = nullptr;
     float* zx_keep = nullptr;    // verify steps: [Mamba layer][kMaxRows][10304] in_proj outputs for rollback()
-    uint8_t *q8 = nullptr, *q8s = nullptr, *q8r = nullptr;   // Sizes::f8: e4m3 X (layout())
-    float *sx8 = nullptr, *sxs = nullptr, *sxr = nullptr;
+    uint8_t *q8 = nullptr, *q8s = nullptr, *q8r = nullptr;   // Sizes::f8: the products' X (layout()) ...
+    uint8_t *sx8 = nullptr, *sxs = nullptr, *sxr = nullptr;   // ... and its scales, x_scales(k) bytes a row
     bool f8on() const { return q8 && !small; }
+    int moe_terms() const { return kN4 && sz.moe4 ? 1 : 2; }   // the terms of X in the MoE layers' products
     // a sub-chunk's normalised rows: in the FP8 form xh holds one sub-chunk (a verify step fits in one)
     __half* xrow(int r0) const { return sz.f8 ? xh : xh + static_cast<size_t>(r0) * kHidden; }
     // a dense product, in the FP8 form when it is on for this chunk (X through the sub-chunk scratch q8s)
     // NIBBLER_NO_NORMQ8=1: the norms write fp16 rows and gemm_quant_x8 reads them (A B runs)
-    bool normq8 = std::getenv("NIBBLER_NO_NORMQ8") == nullptr;
+    bool normq8 = kN4 || std::getenv("NIBBLER_NO_NORMQ8") == nullptr;
     // with normq8: in_proj writes zx in fp16 (NIBBLER_NO_ZX16=1: fp32, A B runs)
-    bool zx16 = std::getenv("NIBBLER_NO_ZX16") == nullptr;
+    bool zx16 = kN4 || std::getenv("NIBBLER_NO_ZX16") == nullptr;
     // with zx16: the chunked scan on the tensor cores (NIBBLER_ROW_SCAN=1: the row scan, the decode kernel's update)
-    bool ssd = std::getenv("NIBBLER_ROW_SCAN") == nullptr;
+    bool ssd = kN4 || std::getenv("NIBBLER_ROW_SCAN") == nullptr;
     // with ssd: the conv writes xBC in fp16, the scan reads it and writes y in fp16, the gated norm reads that
     // (NIBBLER_SSD_F32=1: all in fp32, A B runs)
-    bool ssd16 = std::getenv("NIBBLER_SSD_F32") == nullptr;
+    bool ssd16 = kN4 || std::getenv("NIBBLER_SSD_F32") == nullptr;
     // with zx16: dt in the same product as z and xBC (NIBBLER_DT_APART=1: a product of its own, 8 blocks, A B runs)
-    bool dtsplit = std::getenv("NIBBLER_DT_APART") == nullptr;
+    bool dtsplit = kN4 || std::getenv("NIBBLER_DT_APART") == nullptr;
     void dense(const R8& w, const __half* in, int ldx, int r, void* y, int ldy, GemmEpi epi, cudaStream_t s) {
         if (f8on()) {
-            gemm_quant_x8(in, ldx, r, w.k, q8s, sxs, s);
-            gemm_r8_f8(w, q8s, sxs, r, y, ldy, epi, s);
+            x_quant(in, ldx, r, w.k, q8s, sxs, s);
+            x_product(w, q8s, sxs, r, y, ldy, epi, s);
         } else {
             gemm_r8(w, in, ldx, r, y, ldy, epi, s, acc);
         }
@@ -448,19 +581,21 @@ struct PrefillRunner::Impl {
     }
 
     // MoE layer ms over the chunk's m rows (positions only matter to attention).
-    Result<void> moe(const LayerW& L, int ms, int m) {
+    // l: its index among all layers.
+    Result<void> moe(int l, int m) {
+        const LayerW& L = c.layers[l];
+        const int ms = layer_slot(l);
         cudaStream_t s = c.stream;
         const int q = sz.sub_rows;
         // the norm and the router per sub-chunk (xh keeps every row's normalised input for the experts; in the FP8
         // form a sub-chunk's rows, quantised at once for the experts and the cores)
         const bool cores = cpu_on && !small;
-        constexpr int kSxH = (kHidden + 127) / 128;
+        constexpr size_t kSxH = x_scales(kHidden);
         // The FP8 form without the cores: the norm and the router over the whole chunk at once (no xn, no fp16 rows;
         // a 1024-row sub-chunk gave the router 16 blocks for 36 SMs)
         const bool whole = f8on() && normq8 && norm_w && !cores;
         if (whole) {
-            rmsnorm_rows_q8w(x, L.norm, m, q8, sx8, rinv, s);
-            router_rows_x(L.router, x, rinv, L.norm, m, logits, s);
+            x_norm_router(x, L.norm, L.router, m, q8, sx8, rinv, logits, s, moe_terms());
             mark(ph_router);
         }
         for (int r0 = 0; r0 < m && !whole; r0 += q) {
@@ -469,14 +604,14 @@ struct PrefillRunner::Impl {
             const bool nq = f8on() && normq8;   // the norm writes the experts' e4m3 rows (hr only for the cores)
             if (nq)
                 rmsnorm_rows_q8(x + static_cast<size_t>(r0) * kHidden, L.norm, r, xn, cores ? hr : nullptr,
-                                q8 + static_cast<size_t>(r0) * kHidden, sx8 + static_cast<size_t>(r0) * kSxH, s);
+                                q8 + static_cast<size_t>(r0) * kHidden, reinterpret_cast<float*>(sx8 + static_cast<size_t>(r0) * kSxH), s);
             else
                 rmsnorm_rows(x + static_cast<size_t>(r0) * kHidden, L.norm, r, xn, hr, s);
             router_rows(L.router, xn, r, logits + static_cast<size_t>(r0) * kExperts, s);
             mark(ph_router);
             if (sz.f8 && !small) {
                 if (!nq)
-                    gemm_quant_x8(hr, kHidden, r, kHidden, q8 + static_cast<size_t>(r0) * kHidden,
+                    x_quant(hr, kHidden, r, kHidden, q8 + static_cast<size_t>(r0) * kHidden,
                                   sx8 + static_cast<size_t>(r0) * kSxH, s);
                 if (cores)
                     quant_rows_mapped(hr, r, rq_d + static_cast<size_t>(r0) * kHidden,
@@ -502,18 +637,24 @@ struct PrefillRunner::Impl {
         if (small && c.cpu) moe_job_rows(ids6, wts6, m, c.slot_dev + ms * kExperts, xn, ms, c.counter, c.job, s);
         // the shared expert while the host waits for the counts
         // the FP8 form: q8 holds the chunk's MoE input (the shared expert and every batch read it)
+        const bool fuse = kN4 && whole && l + 1 < kLayers && layer_kind(l + 1) != Kind::moe;   // the shared expert's output and the next norm go into the last combine
         if (f8on() && !sh_sub) {
             for (int r0 = 0; r0 < m; r0 += sh_rows) {
                 const int r = std::min(sh_rows, m - r0);
-                gemm_r8_f8_q(L.sh_up, q8 + static_cast<size_t>(r0) * kHidden, sx8 + static_cast<size_t>(r0) * kSxH, r,
-                             shq, shs, s);
-                gemm_r8_f8(L.sh_down, shq, shs, r, x + static_cast<size_t>(r0) * kHidden, kHidden, GemmEpi::add_f32, s);
+                x_product_q(L.sh_up, q8 + static_cast<size_t>(r0) * kHidden, sx8 + static_cast<size_t>(r0) * kSxH, r,
+                            shq, shs, s, moe_terms());
+                if (fuse)
+                    x_product_out(L.sh_down, shq, shs, r, sy + static_cast<size_t>(r0) * kHidden, sys + static_cast<size_t>(r0) * kSxH, s,
+                                  moe_terms());
+                else
+                    x_product(L.sh_down, shq, shs, r, x + static_cast<size_t>(r0) * kHidden, kHidden, GemmEpi::add_f32, s,
+                              moe_terms());
             }
         } else {
             for (int r0 = 0; r0 < m; r0 += q) {
                 const int r = std::min(q, m - r0);
                 if (f8on())
-                    gemm_r8_f8(L.sh_up, q8 + static_cast<size_t>(r0) * kHidden, sx8 + static_cast<size_t>(r0) * kSxH, r,
+                    x_product(L.sh_up, q8 + static_cast<size_t>(r0) * kHidden, sx8 + static_cast<size_t>(r0) * kSxH, r,
                                sh16, kSharedInter, GemmEpi::relu2_f16, s);
                 else
                     gemm_r8(L.sh_up, xh + static_cast<size_t>(r0) * kHidden, kHidden, r, sh16, kSharedInter,
@@ -552,14 +693,19 @@ struct PrefillRunner::Impl {
         // experts each; an expert whose rows do not fit is split, the rest of its rows opening the next batch (its
         // staging slot is given back after its last piece).
         const int cold_cap = small ? kExperts : std::max(1, sz.slots / 2);
-        // The FP8 form: batches with contiguous compact rows write their fp16 outputs one after another and are added
-        // to x together (up to combine_batches of them): [pend0, pend0 + pend) is waiting in out16.
-        __half* const out16 = reinterpret_cast<__half*>(out32);
+        // The FP8 form: batches with contiguous compact rows write their outputs one after another and are added to x
+        // together (up to combine_batches of them): [pend0, pend0 + pend) is waiting in outq, its scales in outs.
         const int pend_cap = combine * sz.max_batch_rows;
+        uint8_t* const outq = reinterpret_cast<uint8_t*>(out32);
+        uint8_t* const outs = outq + static_cast<size_t>(pend_cap) * kOutRow;
         int pend0 = 0, pend = 0;
-        auto flush = [&] {
-            if (pend > 0) {
-                combine_rows(x, inv, wts6, m, out16, pend0, pend0 + pend, s);
+        auto flush = [&](bool end = false) {
+            if (end && fuse) {
+                x_combine_norm(x, inv, wts6, m, outq, outs, pend0, pend0 + pend, sy, sys, c.layers[l + 1].norm, q8, sx8, s);
+                x_ready = l + 1;
+                mark(ph_combine);
+            } else if (pend > 0) {
+                x_combine(x, inv, wts6, m, outq, outs, pend0, pend0 + pend, s);
                 mark(ph_combine);
             }
             pend = 0;
@@ -622,11 +768,11 @@ struct PrefillRunner::Impl {
                     if (pend > 0 && (pend0 + pend != c0 || c1 - pend0 > pend_cap)) flush();
                     if (pend == 0) pend0 = c0;
                     // relu2 straight into the down product's e4m3 X (the bytes of relu2_f16 + gemm_quant_x8)
-                    gemm_r8_grouped_f8_q(groups, kInter, kHidden, tiles, nt, q8, sx8, gather + c0, q8r, sxr, s);
+                    x_grouped_q(groups, kInter, kHidden, tiles, nt, q8, sx8, gather + c0, c1 - c0, q8r, sxr, s, moe_terms());
                     mark(ph_up);
-                    // fp16 outputs: half the bytes written here and read again by combine_rows
-                    gemm_r8_grouped_f8(groups + kExperts, kHidden, kInter, tiles, nt, q8r, sxr, nullptr,
-                                       out16 + static_cast<size_t>(c0 - pend0) * kHidden, kHidden, GemmEpi::store_f16, s);
+                    const size_t at = static_cast<size_t>(c0 - pend0);
+                    x_grouped_out(groups + kExperts, kHidden, kInter, tiles, nt, q8r, sxr, outq + at * kOutRow,
+                                  outs + at * kOutScales, s, moe_terms());
                     mark(ph_down);
                     pend = c1 - pend0;
                 } else {
@@ -647,7 +793,7 @@ struct PrefillRunner::Impl {
             if (!small) pump();
             ++st.batches;
         }
-        flush();
+        flush(true);
         if (posted) {
             wait_word(rdone_d, rseq, s);
             mark(ph_cpuwait);
@@ -659,6 +805,12 @@ struct PrefillRunner::Impl {
             add_done_rows(x, c.done, m, s);
         }
         return {};
+    }
+
+    void tap(int l, int p0, int m) {
+        if (!c.drafter) return;
+        if (small) c.drafter->tap(l, x, m, c.stream);
+        else c.drafter->prompt_tap(l, x, p0, m);
     }
 
     Result<void> chunk(int p0, int m, float* last_x) {
@@ -677,6 +829,7 @@ struct PrefillRunner::Impl {
             hist_tokens = hist_tokens * keep + m;
         }
         const int q = sz.sub_rows;
+        x_ready = -1;
         mark(ph_embed);   // the start
         embed_rows(c.emb, c.ids, p0, m, x, s);
         mark(ph_embed);
@@ -692,7 +845,8 @@ struct PrefillRunner::Impl {
             const Kind kind = layer_kind(l);
             const int ls = layer_slot(l);
             if (kind == Kind::moe) {
-                FP4_TRY(moe(L, ls, m));
+                FP4_TRY(moe(l, m));
+                tap(l, p0, m);
                 continue;
             }
             for (int r0 = 0; r0 < m; r0 += q) {
@@ -700,11 +854,15 @@ struct PrefillRunner::Impl {
                 float* xr = x + static_cast<size_t>(r0) * kHidden;
                 __half* hr = xrow(r0);
                 // nq: the norm writes the next product's e4m3 X (q8s / sxs) and the product reads it as it is
-                const bool nq = f8on() && normq8;
-                if (nq && norm_w)
-                    rmsnorm_rows_q8w(xr, L.norm, r, q8s, sxs, nullptr, s);
+                const bool nq = f8on() && normq8, have = x_ready == l;   // have: the MoE layer before wrote it
+                const uint8_t* const xi = have ? q8 + static_cast<size_t>(r0) * kHidden : q8s;
+                const uint8_t* const xs = have ? sx8 + static_cast<size_t>(r0) * x_scales(kHidden) : sxs;
+                if (have)
+                    ;
+                else if (nq && norm_w)
+                    x_norm(xr, L.norm, r, q8s, sxs, s);
                 else if (nq)
-                    rmsnorm_rows_q8(xr, L.norm, r, nullptr, nullptr, q8s, sxs, s);
+                    rmsnorm_rows_q8(xr, L.norm, r, nullptr, nullptr, q8s, reinterpret_cast<float*>(sxs), s);
                 else
                     rmsnorm_rows(xr, L.norm, r, nullptr, hr, s);
                 mark(ph_norm);
@@ -726,21 +884,19 @@ struct PrefillRunner::Impl {
                         dw.n = kMHeads;
                         static_assert((kMInner + kMConv) % 128 == 0);   // the split falls between blocks
                         if (dtsplit) {   // one product: dt's 64 outputs are a block of their own, written in fp32
-                            gemm_r8_f8_split(L.in_proj, q8s, sxs, r, zh, kMInProj, zw.n, dt32, kMHeads, s);
+                            x_split(L.in_proj, xi, xs, r, zh, kMInProj, zw.n, dt32, kMHeads, s);
                         } else {
-                            gemm_r8_f8(zw, q8s, sxs, r, zh, kMInProj, GemmEpi::store_f16, s);
-                            gemm_r8_f8(dw, q8s, sxs, r, dt32, kMHeads, GemmEpi::store_f32, s);
+                            x_product(zw, xi, xs, r, zh, kMInProj, GemmEpi::store_f16, s);
+                            x_product(dw, xi, xs, r, dt32, kMHeads, GemmEpi::store_f32, s);
                         }
                         mark(ph_in);
                         if (ssd && ssd16) {
                             __half* xh16 = reinterpret_cast<__half*>(xbc);
-                            mamba_conv_rows(L.mw, zh, r, conv, xh16, s);
-                            mark(ph_conv);
-                            mamba_ssd_rows(L.mw, dt32, kMHeads, xh16, r, ssm, s);
+                            x_conv_scan(L.mw, zh, dt32, r, conv, xh16, ssm, s);
                             mark(ph_scan);
-                            gated_norm_rows_q8(L.mw, zh, xh16, r, q8s, sxs, s);
+                            x_gated(L.mw, zh, xh16, r, q8s, sxs, s);
                             mark(ph_gn);
-                            gemm_r8_f8(L.out_proj, q8s, sxs, r, xr, kHidden, GemmEpi::add_f32, s);
+                            x_product(L.out_proj, q8s, sxs, r, xr, kHidden, GemmEpi::add_f32, s);
                             mark(ph_out);
                             continue;
                         }
@@ -749,14 +905,14 @@ struct PrefillRunner::Impl {
                         if (ssd) mamba_ssd_rows(L.mw, dt32, kMHeads, xbc, r, ssm, s);
                         else mamba_scan_rows_dt(L.mw, dt32, kMHeads, xbc, r, ssm, s);
                         mark(ph_scan);
-                        gated_norm_rows_q8(L.mw, zh, xbc, r, q8s, sxs, s);
+                        gated_norm_rows_q8(L.mw, zh, xbc, r, q8s, reinterpret_cast<float*>(sxs), s);
                         mark(ph_gn);
-                        gemm_r8_f8(L.out_proj, q8s, sxs, r, xr, kHidden, GemmEpi::add_f32, s);
+                        x_product(L.out_proj, q8s, sxs, r, xr, kHidden, GemmEpi::add_f32, s);
                         mark(ph_out);
                         continue;
                     }
                     if (nq)
-                        gemm_r8_f8(L.in_proj, q8s, sxs, r, z, kMInProj, GemmEpi::store_f32, s);
+                        x_product(L.in_proj, xi, xs, r, z, kMInProj, GemmEpi::store_f32, s);
                     else
                         dense(L.in_proj, hr, kHidden, r, z, kMInProj, GemmEpi::store_f32, s);
                     mark(ph_in);
@@ -765,12 +921,12 @@ struct PrefillRunner::Impl {
                     mamba_scan_rows(L.mw, z, xbc, r, ssm, s);
                     mark(ph_scan);
                     if (nq)
-                        gated_norm_rows_q8(L.mw, z, xbc, r, q8s, sxs, s);
+                        gated_norm_rows_q8(L.mw, z, xbc, r, q8s, reinterpret_cast<float*>(sxs), s);
                     else
                         gated_norm_rows(L.mw, z, xbc, r, y16, s);
                     mark(ph_gn);
                     if (nq)
-                        gemm_r8_f8(L.out_proj, q8s, sxs, r, xr, kHidden, GemmEpi::add_f32, s);
+                        x_product(L.out_proj, q8s, sxs, r, xr, kHidden, GemmEpi::add_f32, s);
                     else
                         dense(L.out_proj, y16, kMInner, r, xr, kHidden, GemmEpi::add_f32, s);
                     mark(ph_out);
@@ -778,8 +934,12 @@ struct PrefillRunner::Impl {
                     const size_t lo = static_cast<size_t>(ls) * c.max_ctx;
                     __half* kc = tk;   // kv8: the decoded copy the flash kernel reads (tk null with k8)
                     __half* vc = tv;
-                    const bool k8 = sz.kv8 && sz.k8 && sz.pv16;
-                    if (sz.kv8) {
+                    const bool k8 = k8_codes(sz);
+                    const bool a4 = kN4 && sz.attn4 && sz.kv8 && nq;   // verify steps read the FP16 form
+                    uint8_t* const v4 = reinterpret_cast<uint8_t*>(tk);   // in the decoded K's place
+                    if (a4) {
+                        if (r0 == 0 && p0) x_attn_v(c.v8 + lo * kKVDim, c.vs + lo * 4, c.max_ctx, 0, p0, v4, s);
+                    } else if (sz.kv8) {
                         // the positions before the chunk once per layer (the union region held other things since)
                         if (r0 == 0) kv8_decode_rows(c.k8 + lo * kKVDim, c.v8 + lo * kKVDim, c.ks + lo * 4, c.vs + lo * 4, 0, p0, tk, tv, s);
                     } else {
@@ -787,17 +947,21 @@ struct PrefillRunner::Impl {
                         vc = reinterpret_cast<__half*>(c.vc + lo * kKVDim);
                     }
                     if (nq)
-                        gemm_r8_f8(L.qkv, q8s, sxs, r, qkv16, kQKV, GemmEpi::store_f16, s);
+                        x_product(L.qkv, xi, xs, r, qkv16, kQKV, GemmEpi::store_f16, s);
                     else
                         dense(L.qkv, hr, kHidden, r, qkv16, kQKV, GemmEpi::store_f16, s);
                     mark(ph_qkv);
                     if (sz.kv8)
-                        kv8_append_rows(qkv16, kQKV, r, p0 + r0, c.k8 + lo * kKVDim, c.v8 + lo * kKVDim, c.ks + lo * 4, c.vs + lo * 4, tk, tv, s);
+                        kv8_append_rows(qkv16, kQKV, r, p0 + r0, c.k8 + lo * kKVDim, c.v8 + lo * kKVDim, c.ks + lo * 4, c.vs + lo * 4,
+                                       a4 ? nullptr : tk, a4 ? nullptr : tv, s);
                     else
                         kv_append_rows(qkv16, kQKV, r, p0 + r0, kc, vc, s);
-                    if (k8)
+                    if (a4) {
+                        x_attn_v(c.v8 + lo * kKVDim, c.vs + lo * 4, c.max_ctx, p0 + r0, p0 + r0 + r, v4, s);
+                        x_attn(qkv16, c.k8 + lo * kKVDim, c.ks + lo * 4, v4, c.max_ctx, p0 + r0, r, att16, scratch, s);
+                    } else if (k8)
                         attn_prefill_k8(qkv16, kQKV, c.k8 + lo * kKVDim, c.ks + lo * 4, vc, p0 + r0, r, att16, kQDim, scratch, s);
-                    else if (sz.pv16)
+                    else if (sz.pv16 && !kAttnF16)
                         attn_prefill_pv16(qkv16, kQKV, kc, vc, p0 + r0, r, att16, kQDim, scratch, s);
                     else
                         attn_prefill(qkv16, kQKV, kc, vc, p0 + r0, r, att16, kQDim, scratch, s);
@@ -806,6 +970,7 @@ struct PrefillRunner::Impl {
                     mark(ph_o);
                 }
             }
+            tap(l, p0, m);
         }
         if (last_x) CK(cudaMemcpyAsync(last_x, x + static_cast<size_t>(m - 1) * kHidden, kHidden * 4, cudaMemcpyDeviceToDevice, s));
         CK(cudaGetLastError());
@@ -818,7 +983,7 @@ namespace {
 // Defaults filled in: sub-chunks no longer than the chunk; a batch holds the rows of the busiest expert (at most every
 // row of the chunk).
 PrefillRunner::Sizes normal(PrefillRunner::Sizes sz) {
-    if (sz.sub_rows <= 0 || sz.sub_rows > sz.max_rows) sz.sub_rows = std::min(1024, sz.max_rows);
+    if (sz.sub_rows <= 0 || sz.sub_rows > sz.max_rows) sz.sub_rows = std::min(kPromptSubRows, sz.max_rows);
     sz.sub_rows = std::max(sz.sub_rows, kMaxRows);   // a verify step fits in one sub-chunk (xrow)
     if (sz.max_batch_rows <= 0) sz.max_batch_rows = sz.max_rows;
     if (const char* v = std::getenv("NIBBLER_COMBINE_B")) sz.combine_batches = std::atoi(v);   // A B runs
@@ -853,7 +1018,7 @@ Result<std::unique_ptr<PrefillRunner>> PrefillRunner::create(const PrefillCtx& c
     m.y16 = reinterpret_cast<__half*>(u + l.u_y16);
     m.qkv16 = reinterpret_cast<__half*>(u);
     m.att16 = reinterpret_cast<__half*>(u + l.u_att16);
-    if (sz.kv8 && sz.k8 && sz.pv16) {
+    if (k8_codes(sz)) {
         m.tv = reinterpret_cast<__half*>(u + l.u_kvt);   // K is read as codes: tk stays null
     } else if (sz.kv8) {
         m.tk = reinterpret_cast<__half*>(u + l.u_kvt);
@@ -866,13 +1031,13 @@ Result<std::unique_ptr<PrefillRunner>> PrefillRunner::create(const PrefillCtx& c
     m.out32 = reinterpret_cast<float*>(u + l.u_out32);
     m.combine = l.combine;
     if (sz.f8) {
-        constexpr uint64_t kShRow = kSharedInter + ((kSharedInter + 127) / 128) * 4;   // e4m3 row and its scales
+        constexpr uint64_t kShRow = kSharedInter + x_scales(kSharedInter);
         static_assert(kSharedInter % 128 == 0);
         const uint64_t fit = (l.u_bytes - 512) / kShRow / 128 * 128;
         m.sh_rows = static_cast<int>(std::clamp<uint64_t>(fit, static_cast<uint64_t>(sz.sub_rows),
                                                           static_cast<uint64_t>(sz.max_rows)));
         m.shq = u;
-        m.shs = reinterpret_cast<float*>(u + al(static_cast<uint64_t>(m.sh_rows) * kSharedInter));
+        m.shs = u + al(static_cast<uint64_t>(m.sh_rows) * kSharedInter);
     }
     m.logits = reinterpret_cast<float*>(gpu + l.logits);
     m.ids6 = reinterpret_cast<int*>(gpu + l.ids6);
@@ -889,11 +1054,13 @@ Result<std::unique_ptr<PrefillRunner>> PrefillRunner::create(const PrefillCtx& c
     m.zx_keep = reinterpret_cast<float*>(gpu + l.zx_keep);
     if (sz.f8) {
         m.q8 = gpu + l.q8;
-        m.sx8 = reinterpret_cast<float*>(gpu + l.sx8);
+        m.sx8 = gpu + l.sx8;
         m.q8s = gpu + l.q8s;
-        m.sxs = reinterpret_cast<float*>(gpu + l.sxs);
+        m.sxs = gpu + l.sxs;
         m.q8r = gpu + l.q8r;
-        m.sxr = reinterpret_cast<float*>(gpu + l.sxr);
+        m.sxr = gpu + l.sxr;
+        m.sy = gpu + l.sy;
+        m.sys = gpu + l.sys;
     }
     CK(cudaStreamCreateWithFlags(&m.cs, cudaStreamNonBlocking));
     CK(cudaHostAlloc(reinterpret_cast<void**>(&m.parena), kPinnedArena + 4096, cudaHostAllocDefault));
@@ -943,6 +1110,21 @@ Result<std::unique_ptr<PrefillRunner>> PrefillRunner::create(const PrefillCtx& c
     }
     m.plan_chunk(sz.max_rows);   // every cold expert streamed until a chunk says otherwise
     return r;
+}
+
+uint64_t PrefillRunner::pinned_bytes(const Sizes& sz0, bool cores) {
+    const Sizes sz = normal(sz0);
+    uint64_t b = kPinnedArena + 4096;
+    if (cores && sz.cpu_max_rows > 0)   // the cores' rows, as create() takes them
+        b += static_cast<uint64_t>(std::min(sz.cpu_max_rows, sz.max_rows)) *
+                 (kHidden + kHidden / 16 * 8ull + kHidden * 4ull + kTopK * 12ull) + 64;
+    return b;
+}
+
+void PrefillRunner::point(const PrefillCtx& at) {
+    PrefillCtx& c = impl_->c;
+    c.ids = at.ids, c.conv = at.conv, c.ssm = at.ssm;
+    c.kc = at.kc, c.vc = at.vc, c.k8 = at.k8, c.v8 = at.v8, c.ks = at.ks, c.vs = at.vs;
 }
 
 Result<void> PrefillRunner::run(int p0, int n, float* last_x) {

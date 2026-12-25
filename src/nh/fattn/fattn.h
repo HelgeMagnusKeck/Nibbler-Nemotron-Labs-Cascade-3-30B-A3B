@@ -22,7 +22,7 @@ void kv_append_rows(const __half* qkv, int ldq, int n, int p0, __half* kc, __hal
 void kv8_append_rows(const __half* qkv, int ldq, int n, int p0, uint8_t* k8, uint8_t* v8, uint16_t* ks, uint16_t* vs,
                      __half* tk, __half* tv, cudaStream_t s);
 // kv8: decodes positions p0 .. p1 - 1 of the codes into tk, tv. tk may be null here and in kv8_append_rows: K is
-// then not decoded (attn_prefill_k8 reads the codes).
+// then not decoded (attn_prefill_k8 reads the codes). In kv8_append_rows tv may be null too (attn_prefill_e4).
 void kv8_decode_rows(const uint8_t* k8, const uint8_t* v8, const uint16_t* ks, const uint16_t* vs, int p0, int p1,
                      __half* tk, __half* tv, cudaStream_t s);
 
@@ -49,6 +49,21 @@ void attn_prefill_pv16(const __half* qkv, int ldq, const __half* kc, const __hal
 // vc (decoded FP16) as before. Same scratch.
 void attn_prefill_k8(const __half* qkv, int ldq, const uint8_t* k8, const uint16_t* ks, const __half* vc, int p0, int n,
                      __half* out, int ldo, void* scratch, cudaStream_t s);
+
+#ifdef NIBBLER_N1X
+// attn_prefill_k8 with half the tensor work: each query vector's 64-dim group as one int8 part (error <= max |q| / 254)
+// and P V in e4m3 (P against the largest score of its 64 keys, V from v4_decode_rows). On real activations (six
+// layers, an 8K prompt) the outputs' RMS error against exact FP16 K and V is 1.9 / 7.2 / 5.4 / 5.0 / 4.1 / 3.1 %, of
+// which the kv8 cache itself is 0.8 / 7.0 / 5.2 / 3.5 / 3.7 / 2.5. Same scratch.
+void attn_prefill_e4(const __half* qkv, int ldq, const uint8_t* k8, const uint16_t* ks, const uint8_t* v4, const float* v4s,
+                     int p0, int n, __half* out, int ldo, void* scratch, cudaStream_t s);
+// The V attn_prefill_e4 reads, from the kv8 codes of positions p0 .. p1 - 1: e4m3 in tiles of 64 positions (the tile
+// p0 lies in is written whole, from its first position on; places past p1 are zeros), a scale's log2 per tile and head.
+// v4: v4_bytes(max_ctx), v4s: v4_scales(max_ctx) floats.
+void v4_decode_rows(const uint8_t* v8, const uint16_t* vs, int p0, int p1, uint8_t* v4, float* v4s, cudaStream_t s);
+constexpr size_t v4_bytes(int max_ctx) { return (static_cast<size_t>(max_ctx) + 63) / 64 * (64 * 256); }
+constexpr size_t v4_scales(int max_ctx) { return (static_cast<size_t>(max_ctx) + 63) / 64 * 2; }
+#endif
 
 // Scratch attn_prefill needs (bytes) for chunks of up to max_n rows in a context of up to max_ctx positions.
 size_t attn_prefill_scratch(int max_n, int max_ctx);

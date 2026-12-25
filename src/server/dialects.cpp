@@ -27,6 +27,7 @@ constexpr std::string_view kPassKeys[] = {"model",
                                           "reasoning_budget",
                                           "cache_salt",
                                           "cache_prompt",
+                                          "service_tier",
                                           "parallel_tool_calls"};
 
 bool fail(DialectError& e, std::string message, std::string param = {}, std::string code = {}) {

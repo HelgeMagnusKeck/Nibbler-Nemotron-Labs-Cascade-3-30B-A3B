@@ -3,6 +3,8 @@
 // of each finishes its level; the third's ranks the candidates, applies the chain and writes token and logprobs.
 #include "src/nh/sample/sample.h"
 
+#include "src/nh/pdl.cuh"
+
 #include <cfloat>
 #include <climits>
 #include <cstdint>
@@ -50,7 +52,17 @@ struct State {
     // window counts per token id; only gathered ids are ever counted, and the last block zeroes those
     uint32_t wcount[kSampleMaxVocab];
 };
+#ifdef FP4_SAMPLE_ROWS   // sample_rows.cu: the same kernels, a token row for each blockIdx.y
+__device__ State g_rows[FP4_SAMPLE_ROWS];
+__device__ uint32_t g_rows_done;
+#define g_st g_rows[blockIdx.y]
+#define FP4_ROW static_cast<int>(blockIdx.y)
+#define FP4_OWN , int own   // 1: every row has parameters and a position of its own, 0: they share row 0's
+#else
 __device__ State g_st;
+#define FP4_ROW 0
+#define FP4_OWN
+#endif
 
 // NaN ranks as -inf, -0 as +0 (so equal logits tie by id, as argmax_next's comparison has it).
 __device__ __forceinline__ float clean(float v) {
@@ -200,6 +212,9 @@ __device__ uint32_t philox(uint64_t seed, uint32_t step) {
 // count above -inf: a masked token can never be drawn, and a mask leaving fewer than 256 would otherwise tie
 // a hundred thousand -inf keys at the threshold (the slow near-tie path).
 __global__ void __launch_bounds__(kThreads) stats_kernel(const float* __restrict__ logits, int vocab) {
+    pdl_trigger();
+    pdl_wait();
+    logits += static_cast<size_t>(FP4_ROW) * vocab;
     __shared__ uint32_t hist[kBins];
     __shared__ Acc sacc[kWarps];
     __shared__ uint32_t sscan[kWarps];
@@ -281,9 +296,12 @@ __global__ void __launch_bounds__(kThreads) stats_kernel(const float* __restrict
 // Only when the first level left more than kCap keys: a histogram of the next 12 key bits over the logits in the
 // first level's bin; last block: the second level.
 __global__ void __launch_bounds__(kThreads) refine_kernel(const float* __restrict__ logits, int vocab) {
+    pdl_trigger();
+    pdl_wait();
     __shared__ uint32_t sscan[kWarps];
     __shared__ int flag;
     if (!g_st.refine) return;
+    logits += static_cast<size_t>(FP4_ROW) * vocab;
     const int t = threadIdx.x, lane = t & 31;
     const uint32_t b1 = g_st.prefix;
     for (int j = 0; j < kPerThread; ++j) {
@@ -465,14 +483,24 @@ __device__ void top_sorted(int n, Sel& s, Pick& p, unsigned long long* dst) {
 }
 
 __global__ void __launch_bounds__(kThreads) pick_kernel(const float* __restrict__ logits, int vocab, SampleParams* prm,
-                                                         int* ids, int* pos, const int* prompt_end, SampleOut* out) {
+                                                         int* ids, int* pos, const int* prompt_end, SampleOut* out FP4_OWN) {
+    pdl_trigger();
+    pdl_wait();
     __shared__ Pick p;
     __shared__ int flag;
     const int t = threadIdx.x, lane = t & 31;
     const bool fallback = g_st.fallback != 0;
+    logits += static_cast<size_t>(FP4_ROW) * vocab;
+    out += FP4_ROW;
+#ifdef FP4_SAMPLE_ROWS
+    prm += own * FP4_ROW, pos += own * FP4_ROW;
+    const int ahead = own ? 0 : FP4_ROW;
+#else
+    constexpr int ahead = 0;
+#endif
     // every block reads these before the last one changes step and pos
     const SampleParams P = *prm;
-    const int at = *pos;
+    const int at = *pos + ahead;
     const bool penalize = P.last_n != 0 && (P.repetition != 1.0f || P.frequency != 0.0f || P.presence != 0.0f);
     const int w0 = window_start(P.last_n, at);
     if (!fallback) {
@@ -554,7 +582,7 @@ __global__ void __launch_bounds__(kThreads) pick_kernel(const float* __restrict_
         if (t == keep) p.ck = c;
         __syncthreads();
         const float ck = p.ck;
-        const float u = static_cast<float>(philox(P.seed, P.step) >> 8) * (1.0f / 16777216.0f);
+        const float u = static_cast<float>(philox(P.seed, P.step + ahead) >> 8) * (1.0f / 16777216.0f);
         const float target = u * ck;
         if (t <= keep && c > target) atomicMin(&p.sel, t);
         if (t <= keep && c >= ck) atomicMin(&p.last, t);   // u * ck rounded up to ck: the last token with mass
@@ -579,22 +607,44 @@ __global__ void __launch_bounds__(kThreads) pick_kernel(const float* __restrict_
     if (t == 0 || t < n_top) __threadfence_system();
     __syncthreads();
     if (t == 0) {
+#ifdef FP4_SAMPLE_ROWS
+        g_st.n_buf = 0;
+        g_st.ticket[2] = 0;
+        if (own) return;   // the caller moves them
+        __threadfence();
+        if (atomicAdd(&g_rows_done, 1u) != gridDim.y - 1) return;   // the last row to end moves step and position
+        __threadfence_system();
+        g_rows_done = 0;
+        prm->step = P.step + gridDim.y;
+        *pos = at - ahead + static_cast<int>(gridDim.y);
+#else
         prm->step = P.step + 1;
         g_st.n_buf = 0;
         g_st.ticket[2] = 0;
         *pos = at + 1;
+#endif
     }
 }
 
 }  // namespace
 
+#ifdef FP4_SAMPLE_ROWS
+void sample_rows(const float* logits, int vocab, int rows, SampleParams* params, int* ids, int* pos, const int* prompt_end,
+                 SampleOut* out, cudaStream_t s, bool own) {
+    if (vocab < 1 || vocab > kSampleMaxVocab || rows < 1 || rows > FP4_SAMPLE_ROWS) return;
+    const dim3 grid((vocab + kPerBlock - 1) / kPerBlock, rows);
+    launch_pdl(stats_kernel, grid, kThreads, 0, s, logits, vocab);
+    launch_pdl(refine_kernel, grid, kThreads, 0, s, logits, vocab);
+    launch_pdl(pick_kernel, grid, kThreads, 0, s, logits, vocab, params, ids, pos, prompt_end, out, own);
+}
+#else
 void sample_next(const float* logits, int vocab, SampleParams* params, int* ids, int* pos, const int* prompt_end,
                  SampleOut* out, cudaStream_t s) {
     if (vocab < 1 || vocab > kSampleMaxVocab) return;
     const int blocks = (vocab + kPerBlock - 1) / kPerBlock;
-    stats_kernel<<<blocks, kThreads, 0, s>>>(logits, vocab);
-    refine_kernel<<<blocks, kThreads, 0, s>>>(logits, vocab);
-    pick_kernel<<<blocks, kThreads, 0, s>>>(logits, vocab, params, ids, pos, prompt_end, out);
+    launch_pdl(stats_kernel, dim3(blocks), kThreads, 0, s, logits, vocab);
+    launch_pdl(refine_kernel, dim3(blocks), kThreads, 0, s, logits, vocab);
+    launch_pdl(pick_kernel, dim3(blocks), kThreads, 0, s, logits, vocab, params, ids, pos, prompt_end, out);
 }
 
 cudaError_t sample_stats(SampleStats* st) {
@@ -611,5 +661,7 @@ cudaError_t sample_stats(SampleStats* st) {
     st->fallback = fb;
     return cudaSuccess;
 }
+
+#endif
 
 }  // namespace fp4::nh

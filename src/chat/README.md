@@ -22,7 +22,7 @@ Tests: `tests/chat` (target `chat_tests`). Build: `build.cmd textchat src/json+s
 | `Encoder(tok, EncoderOptions)` | One per server; thread-safe. Options: `default_effort` (high = thinking on), `cache_bytes` (256 MB), `cache_min_bytes` (256). |
 | `encode(request, prompt, &error, EncodeOptions)` | `request` is the root object of the body. Fills `prompt`; `false` with one sentence for an HTTP 400 in `error`. `EncodeOptions`: `want_text` (also keep `Prompt::text`), `add_generation_prompt` (true). |
 | `Prompt` | `ids`; `turns` (message index or `kServerTurn` / `kGenerationPrompt`, role, `token_begin`/`token_end`); `segments` (token and byte range, `special`); `media` (always empty); `tools` (`ToolSpec`: name and function object, views into the request); `text`; `effort`, `thinking()`; `preserve_thinking`; `tool_choice`, `forced_tool`; `cached_bytes`. Reuse one `Prompt` per connection: its scratch makes later encodes allocation-free. |
-| `Encoder::forced_opening(name)` | For `tool_choice` required (one tool) or named: `"<tool_call>\n<function=NAME>\n"`, which the server feeds to the model and to the parser (`encode_with_special`). An empty name gives `"<tool_call>\n<function"`. |
+| `Encoder::forced_opening(name)` | For `tool_choice` required (one tool) or named: `"\n<tool_call>\n<function=NAME>\n"`, which the server feeds to the model and to the parser (`encode_with_special`). An empty name gives `"\n<tool_call>\n<function"`. The first newline is the one the model and the template write between `</think>` and a call: without it the next turn's prompt would leave the cached ids there. |
 | `cache_stats()`, `clear_cache()` | The segment cache: hits, misses, entries, bytes, evictions. |
 
 What changed against the Qwen4 version, for the server:
@@ -42,7 +42,7 @@ What changed against the Qwen4 version, for the server:
   `preserve_thinking == false` now means "truncate".
 - An empty `messages` list is refused (the template reads `messages[0]`).
 
-`src/chat/call_names.h` (GitHub issue #16; the engine side is src/engine README "Call names"):
+`src/chat/call_names.h` (GitHub issue #16; the engine side is `src/nh/engine/constraint.h`):
 
 | What | Meaning |
 |---|---|
@@ -54,10 +54,10 @@ What changed against the Qwen4 version, for the server:
 
 | What | Meaning |
 |---|---|
-| `Parser(tok)`, `reset(thinking, tools)` | One per generation, reused. `thinking`: the prompt ends in an open `<think>` (`Prompt::thinking()`). `tools`: `Prompt::tools`; their schemas decide which values stay text. |
+| `Parser(tok)`, `reset(thinking, tools, unknown, think_calls)` | One per generation, reused. `thinking`: the prompt ends in an open `<think>` (`Prompt::thinking()`). `tools`: `Prompt::tools`; their schemas decide which values stay text. `unknown` (default `Unknown::call`): what a call to a name outside `tools` becomes. `think_calls` (default true): false keeps a `<tool_call>` in the thinking as thinking text (`tool_choice` required or named). |
 | `push(id, events)` | `events` is cleared and gets what the token produced; the views stay valid until the next call. Returns true when the token ended the reply (`<\|im_end\|>` 11, `</s>` 2). |
 | `finish(reason, events)` | The reply ends without an end token (`EndReason::length`, `cancelled`): flushes held bytes, closes an open call, sends `end`. |
-| `Event` | `reasoning` / `content` (text), `tool_start` (text = name), `tool_args` (a piece of compact JSON), `tool_end` (text = the arguments as `json.dumps`; `complete` false for a call cut off, then `raw` = `"<tool_call>"` + body as written), `end` (`reason`). `call` is the call's index. |
+| `Event` | `reasoning` / `content` (text), `tool_start` (text = name), `tool_args` (a piece of compact JSON), `tool_end` (text = the arguments as `json.dumps`; `raw` = the call as written: `"<tool_call>"`, the body and `"</tool_call>"` when it came; `complete` false for a call cut off), `end` (`reason`). `call` is the call's index. |
 | `finish_reason()` | `"tool_calls"`, `"length"` or `"stop"` (rule below). Also `ended()`, `in_thinking()`, `calls_complete()`, `call_cut()`. |
 
 ### Usage
@@ -319,6 +319,12 @@ runs to the end of the prompt.
     `<tool_call>` and the held text are reasoning.
 
   A call opened in the thinking ends the thinking early: text after the call stays `reasoning` up to `</think>`.
+
+  No call opens in the thinking (`<tool_call>` is reasoning) when `reset`'s `think_calls` is false, because the request
+  forces its call after the thinking, nor with no tools and `Unknown::text`, because no call could be valid. A call opened
+  there that turns out to be none (invalid, below, or `</think>` before its name's `>`) is reasoning too, and the reply is
+  back in the thinking as if the tag had opened nothing. Until the name is decided `in_thinking()` stays true, so the
+  server's thinking budget and `reasoning_tokens` never take such a body for the answer.
 - **Answer.** Text is `content`. `</think>` and `</tool_call>` are text, and `<tool_call>` opens a call.
 - **Newlines before a call.** The template writes the stripped answer, then `"\n"`, then the calls. So `\n`
   characters at the end of the answer so far are held:
@@ -327,7 +333,8 @@ runs to the end of the prompt.
   - sent with the next text or tag otherwise, and at the end of the reply.
 
   For example, `"Let me look.\n\n"` + a call gives the content `"Let me look."`.
-- **After a call**, `\n` characters at the start of the following text are dropped.
+- **After a call**, `\n` characters at the start of the following text are dropped. After a call that became text they
+  are text too.
 
 **Code in the thinking** (Basalt's CodeTracker, per line):
 
@@ -344,7 +351,10 @@ runs to the end of the prompt.
 
 1. Left-stripped, it must start with `<function=`; the name runs to the first `>`. Otherwise (or if the body ends
    first) the call is invalid: `"<tool_call>"`, the body and `"</tool_call>"` are sent as text (content, or
-   reasoning after a call in the thinking), as soon as that is known.
+   reasoning after a call in the thinking), as soon as that is known. `reset`'s `Unknown` (the server's choice,
+   src/server/README.md "Tool calls") makes a name outside the request's tools invalid too: `text` every such name,
+   `name_like` one that is no function name (`tool_name_like`: letters, digits, `_`, `-`, `.`, 1 to 128 bytes), `call`
+   (the default) none.
 2. Between parameters:
    - white space is skipped;
    - `<parameter=NAME>` opens a parameter;
@@ -392,7 +402,7 @@ pieces equal the final arguments; a repeated key appears twice, and JSON readers
 - A call still open whose arguments were complete (`</function>` seen, only `</tool_call>` missing) is a complete
   call.
 - A call cut earlier ends with `tool_end`, `complete = false`, its arguments as far as they were read, and `raw` =
-  `"<tool_call>"` + body.
+  `"<tool_call>"` + body. (A complete call's `raw` ends with `"</tool_call>"` when that came.)
 - An open call with no name yet is text.
 
 `finish_reason` is `"length"` for the token cap, and `"tool_calls"` when an end token came after at least one call and
@@ -489,6 +499,7 @@ saves 90 % of the uncached time.
     - values by schema, repeated parameters, unknown tools;
     - `</parameter>` inside values, quoted calls;
     - calls in the thinking at line start, mid-line and in a fence;
+    - unknown names under each `Unknown`, and calls in the thinking that turn out to be none;
     - `</s>` inside a call and as the end, other added tokens as text, cut characters.
   - String-value hold-back and a forced call.
   - 4,000 random token streams (tag pieces, control tokens, any id), checked for invariants:
@@ -505,19 +516,21 @@ saves 90 % of the uncached time.
   added tokens never. Each name as the tokenizer spells it walks to `kDone`; 4,000 random walks through allowed ids
   all end in an offered name and reach every name; `"=read"` goes on with `">"` and `"_"`; `"=write_file"`,
   `<|im_end|>` and `</s>` are refused. 61 states, 625 allowed ids, the largest state 82, state 0 allows 4. Build: 6
-  names 0.14 ms; 128 long names 0.4 ms, 194 states, the largest 86 ids. The Cascade-3 engine does not apply the
-  constraint yet (src/server/engine_api.h `RequestSpec::call_names`): a forced call's name is written freely.
+  names 0.14 ms; 128 long names 0.4 ms, 194 states, the largest 86 ids. The engine applies the
+  constraint (`RequestSpec::call_names`) since 2026-12-25: src/nh/engine/constraint.h.
 
-Results (2026-12-23, after the update to upstream 125234e): 14,864 checks, 0 failed. The cases are 668/668 exact
-and 27/27 refused. The parser passes 300/300 round trips, 7,094/7,094 split feeds, 76/76 hand-made replies and
-4,000/4,000 random streams; names 76/76.
+Results (2026-12-25): 15,488 checks, 0 failed. The cases are 668/668 exact
+and 27/27 refused, and all 596 calls that follow `</think>` in the reference's prompts begin with the text
+`forced_opening` writes. The parser passes 300/300 round trips, 7,094/7,094 split feeds, 76/76 hand-made replies,
+27/27 unknown names and calls in the thinking, and 4,000/4,000 random streams; names 76/76.
 
 ## Open points
 
-- **No captured Cascade-3 replies.** The parser's rules come from the template's call syntax and Nibbler's Qwen4
-  parser. They are checked by round trips, hand-made replies and random streams, not against what the model really
-  writes. A first serving run should compare them with real replies: newlines around calls, Python literals, calls
-  in the thinking.
+- **Few real Cascade-3 replies.** The parser's rules come from the template's call syntax and Nibbler's Qwen4
+  parser, checked by round trips, hand-made replies and random streams. Seen on the real model (2026-12-25): a call after
+  thinking is `"\n<tool_call>\n<function=..."`, as the template prints it, and is read right. Without thinking the model
+  sometimes leaves `<tool_call>` out and starts with `<function=NAME>`; that stays text. Python literals and calls in the
+  thinking were not seen yet.
 - **Our own request rules.** The rendering and the ids are checked against an independent reference (jinja2 and the
   `tokenizers` library). The request-to-template rules of section 1 are not: they are ours, written twice (C++ and
   Python) by the same author. This covers joined parts, null and number content, argument wrapping, strict JSON for

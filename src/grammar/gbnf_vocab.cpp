@@ -24,7 +24,7 @@ uint64_t fingerprint(const chat::TokenIndex& index) {
 
 std::shared_ptr<const VocabTrie> build(const chat::TokenIndex& index) {
     auto t = std::make_shared<VocabTrie>();
-    t->base_tokens = index.tokenizer().vocab_size();   // Cascade fork: only reached without added tokens (gbnf.cpp)
+    t->first_byte = index.tokenizer().special_count();
     t->vocab = index.tokenizer().vocab_size();
     const size_t guess = 650000;
     t->byte.reserve(guess), t->depth.reserve(guess), t->end.reserve(guess), t->id.reserve(guess);
@@ -32,11 +32,11 @@ std::shared_ptr<const VocabTrie> build(const chat::TokenIndex& index) {
     std::string_view prev;
     for (int i = 0; i < index.size(); ++i) {
         const std::string_view b = index.bytes(i);
-        if (b.empty() || b.size() > 255) continue;   // depth is a byte; Qwen4's longest token has 128
+        if (b.empty() || b.size() > 255) continue;   // depth is a byte
         size_t l = 0;
         const size_t lim = std::min(b.size(), prev.size());
         while (l < lim && b[l] == prev[l]) ++l;
-        if (l == b.size()) continue;   // the same bytes twice (tiktoken has none): the first id stands for them
+        if (l == b.size()) continue;   // the same bytes twice (the tokenizer has none): the first id stands for them
         while (open.size() > l) {
             t->end[open.back()] = static_cast<uint32_t>(t->byte.size());
             open.pop_back();

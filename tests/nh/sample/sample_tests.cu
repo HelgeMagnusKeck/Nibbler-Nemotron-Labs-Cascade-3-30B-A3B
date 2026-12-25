@@ -1,10 +1,12 @@
 // sample_tests.cu - nh_sample_tests: src/nh/sample against CPU references: greedy = argmax with ties (and rows of
 // near-ties that take the fallback), draw frequencies against the target distribution after top-k / top-p / min-p /
 // temperature (chi-square), penalties (greedy exact over the whole vocabulary; a penalized distribution), logprobs
-// against a double log-softmax, the prompt_end rule, seeds. Then microseconds per call inside a CUDA graph. Exits 0/1.
+// against a double log-softmax, the prompt_end rule, seeds; on the N1X the rows of a verify step in one call against a
+// call each. Then microseconds per call inside a CUDA graph. Exits 0/1.
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -749,6 +751,156 @@ int main() {
         report(diff_ab == 0 && diff_ac > 1200 && a[0] >= 0, line);
     }
 
+#ifdef NIBBLER_N1X
+    // ---------------------------------------------------------------------------------------- rows at once
+    std::printf("7. sample_rows over 1 .. 64 rows = as many sample_next calls, every output, bit for bit\n");
+    {
+        constexpr int kR = 64, kStart = 300;
+        float* rl = nullptr;
+        SampleOut *o = nullptr, *o_d = nullptr;
+        CK(cudaMalloc(&rl, static_cast<size_t>(kR) * kV * 4));
+        CK(cudaHostAlloc(&o, kR * sizeof(SampleOut), cudaHostAllocMapped));
+        CK(cudaHostGetDevicePointer(&o_d, o, 0));
+        std::vector<float> lg(static_cast<size_t>(kR) * kV);
+        for (int t = 0; t < kR; ++t) {   // plain rows between the select's special cases
+            float* l = lg.data() + static_cast<size_t>(t) * kV;
+            const int kind = t % 6;
+            for (int i = 0; i < kV; ++i)
+                l[i] = kind == 1 ? static_cast<float>(20.0 + 0.5 * rng.gauss())   // the second radix level
+                     : kind == 3 ? -INFINITY : static_cast<float>(2.5 * rng.gauss());
+            if (kind == 3) for (int i = 0; i < 10; ++i) l[rng.below(kV)] = static_cast<float>(rng.gauss());
+            if (t == 5) std::fill(l, l + kV, 1.25f);   // the fallback
+        }
+        CK(cudaMemcpy(rl, lg.data(), lg.size() * 4, cudaMemcpyHostToDevice));
+        std::vector<int> ids(kStart + kR + 8), got[2];
+        for (int t = 0; t < static_cast<int>(ids.size()); ++t) ids[t] = t % 3 ? rng.below(kV) : ids[t / 2];
+        int calls = 0, wrong = 0;
+        for (const int rows : {1, 2, 5, 8, 33, 64})
+            for (int mode = 0; mode < 4; ++mode) {
+                SampleParams P = base_params(), after[2];
+                P.temperature = mode & 1 ? 0.8f : 0.0f;
+                P.top_p = 0.95f;
+                P.last_n = mode & 2 ? 200 : 0;
+                P.repetition = 1.1f;
+                P.presence = 0.4f;
+                P.frequency = 0.2f;
+                P.top_logprobs = 5 * mode;
+                P.step = 77;
+                std::vector<SampleOut> seen[2];
+                int at[2];
+                for (int way = 0; way < 2; ++way) {
+                    CK(cudaMemcpy(d.ids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
+                    put_params(d, P);
+                    put_int(d.pos, kStart);
+                    put_int(d.pend, kStart + rows);   // the rows' own ids are given, as drafts are
+                    std::memset(o, 0, kR * sizeof(SampleOut));
+                    if (way) sample_rows(rl, kV, rows, d.prm, d.ids, d.pos, d.pend, o_d, d.s);
+                    else
+                        for (int t = 0; t < rows; ++t)
+                            sample_next(rl + static_cast<size_t>(t) * kV, kV, d.prm, d.ids, d.pos, d.pend, o_d + t, d.s);
+                    CK(cudaGetLastError());
+                    CK(cudaStreamSynchronize(d.s));
+                    seen[way].assign(o, o + kR);
+                    got[way].resize(ids.size());
+                    CK(cudaMemcpy(got[way].data(), d.ids, ids.size() * 4, cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(&after[way], d.prm, sizeof(SampleParams), cudaMemcpyDeviceToHost));
+                    at[way] = get_int(d.pos);
+                }
+                ++calls;
+                wrong += std::memcmp(seen[0].data(), seen[1].data(), kR * sizeof(SampleOut)) != 0 || got[0] != got[1] ||
+                         got[1][kStart + rows] != o[rows - 1].token || std::memcmp(&after[0], &after[1], sizeof(SampleParams)) != 0 ||
+                         at[0] != at[1] || at[1] != kStart + rows;
+            }
+        std::snprintf(line, sizeof line, "%d calls (greedy, sampled, with and without penalties): %d differ", calls, wrong);
+        report(wrong == 0, line);
+        {   // own: rows of different texts, each with its own parameters, seed, draw and place in the ids
+            constexpr int kEach = 40;
+            std::vector<SampleParams> P(kR);
+            std::vector<int> at(kR), own_ids(kR * kEach);
+            for (int& i : own_ids) i = rng.below(kV);
+            for (int t = 0; t < kR; ++t) {
+                P[t] = base_params();
+                P[t].temperature = t % 2 ? 0.6f + 0.01f * static_cast<float>(t) : 0.0f;
+                P[t].top_k = t % 5 ? 0 : 20;
+                P[t].top_p = 0.9f;
+                P[t].last_n = t % 3 ? 5 + t % 7 : 0;
+                P[t].repetition = 1.1f;
+                P[t].seed = 1000ull + t, P[t].step = 7u * t, P[t].top_logprobs = t % 4;
+                at[t] = t * kEach + 15 + t % 20;
+            }
+            SampleParams* prm = nullptr;
+            int *pos = nullptr, *place = nullptr;
+            CK(cudaMalloc(&prm, kR * sizeof(SampleParams)));
+            CK(cudaMalloc(&pos, kR * 4));
+            CK(cudaMalloc(&place, own_ids.size() * 4));
+            CK(cudaMemcpy(prm, P.data(), kR * sizeof(SampleParams), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(pos, at.data(), kR * 4, cudaMemcpyHostToDevice));
+            int differ = 0, moved = 0;
+            for (const int rows : {2, 8, 64}) {
+                std::vector<SampleOut> seen[2];
+                for (int way = 0; way < 2; ++way) {
+                    CK(cudaMemcpy(place, own_ids.data(), own_ids.size() * 4, cudaMemcpyHostToDevice));
+                    put_int(d.pend, 0);
+                    std::memset(o, 0, kR * sizeof(SampleOut));
+                    if (way) sample_rows(rl, kV, rows, prm, place, pos, d.pend, o_d, d.s, true);
+                    else
+                        for (int t = 0; t < rows; ++t) {
+                            put_params(d, P[t]);
+                            put_int(d.pos, at[t]);
+                            sample_next(rl + static_cast<size_t>(t) * kV, kV, d.prm, place, d.pos, d.pend, o_d + t, d.s);
+                            CK(cudaStreamSynchronize(d.s));
+                        }
+                    CK(cudaGetLastError());
+                    CK(cudaStreamSynchronize(d.s));
+                    seen[way].assign(o, o + kR);
+                }
+                for (int t = 0; t < rows; ++t) differ += std::memcmp(&seen[0][t], &seen[1][t], sizeof(SampleOut)) != 0;
+                std::vector<SampleParams> back(kR);
+                std::vector<int> back_at(kR);
+                CK(cudaMemcpy(back.data(), prm, kR * sizeof(SampleParams), cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(back_at.data(), pos, kR * 4, cudaMemcpyDeviceToHost));
+                moved += std::memcmp(back.data(), P.data(), kR * sizeof(SampleParams)) != 0 || back_at != at;
+            }
+            CK(cudaFree(prm));
+            CK(cudaFree(pos));
+            CK(cudaFree(place));
+            std::snprintf(line, sizeof line, "2, 8 and 64 rows with parameters and places of their own: %d rows differ, moved in %d calls", differ, moved);
+            report(differ == 0 && moved == 0, line);
+        }
+        CK(cudaMemcpy(rl + 5ull * kV, lg.data(), kV * 4, cudaMemcpyHostToDevice));   // no fallback row in the times
+        for (const int rows : {2, 8, 64}) {
+            double us[2];
+            for (int way = 0; way < 2; ++way) {
+                put_int(d.pos, kStart);
+                put_int(d.pend, INT_MAX);
+                CK(cudaStreamBeginCapture(d.s, cudaStreamCaptureModeThreadLocal));
+                for (int i = 0; i < 10; ++i)
+                    if (way) sample_rows(rl, kV, rows, d.prm, d.ids, d.pos, d.pend, o_d, d.s);
+                    else
+                        for (int t = 0; t < rows; ++t)
+                            sample_next(rl + static_cast<size_t>(t) * kV, kV, d.prm, d.ids, d.pos, d.pend, o_d + t, d.s);
+                cudaGraph_t g = nullptr;
+                CK(cudaStreamEndCapture(d.s, &g));
+                cudaGraphExec_t e = nullptr;
+                CK(cudaGraphInstantiate(&e, g, 0));
+                CK(cudaGraphDestroy(g));
+                us[way] = 1e9;
+                for (int rep = 0; rep < 5; ++rep) {
+                    put_int(d.pos, kStart);
+                    const auto t0 = std::chrono::steady_clock::now();
+                    CK(cudaGraphLaunch(e, d.s));
+                    CK(cudaStreamSynchronize(d.s));
+                    us[way] = std::min(us[way], std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 10);
+                }
+                CK(cudaGraphExecDestroy(e));
+            }
+            std::printf("  %2d rows: one by one %7.1f us, at once %6.1f us\n", rows, us[0], us[1]);
+        }
+        CK(cudaFree(rl));
+        CK(cudaFreeHost(o));
+    }
+
+#endif
     // ---------------------------------------------------------------------------------------- timing
     std::printf("timing: microseconds per call, CUDA graph of %d calls (ids written, as in decode)\n", kGraphCalls);
     {

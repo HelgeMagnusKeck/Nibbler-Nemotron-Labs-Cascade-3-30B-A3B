@@ -1,7 +1,8 @@
 # installed_layout.py - nibbler.exe started from an installed layout, as on another laptop: <tmp>\bin\nibbler.exe and
 # <tmp>\models\qwen4-nvfp4\ with only the tokenizer's two files (the fake engine reads nothing else). Checks that it
 # finds <exe dir>\..\models without --models, that --models overrides it, the plain missing-file and missing-folder
-# messages, and that without a models folder this machine's own folders are used. CPU only (--fake, no GPU):
+# messages, that without a models folder this machine's own folders are used, and that the switches removed 2026-12-23
+# (--k8-tma, --qfuse, --pick-parts, --sc5 and their --no- forms) still start it, each ignored. CPU only (--fake, no GPU):
 #   <basalt>\.venv\Scripts\python.exe -I tests\server\installed_layout.py build\<name>\bin\nibbler.exe
 # Prints what it checked; exit 0 when everything passed, 1 otherwise.
 import json
@@ -110,6 +111,8 @@ def main():
         h = subprocess.run([exe, "--help"], capture_output=True, text=True, timeout=10)
         check(h.returncode == 0 and all(f in h.stdout for f in ("--models", "--model-dir", "--drafter-dir", "--w4-file")),
               "--help exits 0 and names --models, --model-dir, --drafter-dir, --w4-file", h.stdout + h.stderr)
+        check(not any(f in h.stdout for f in ("k8-tma", "qfuse", "pick-parts", "sc5")),
+              "--help names none of the switches removed 2026-12-23", h.stdout)
 
         # 1. no flag: <exe dir>\..\models
         props, tok, out, err = serve(exe, [], elsewhere)
@@ -157,6 +160,12 @@ def main():
             check(code == 1 and "no models folder next to the program" in err,
                   "without a models folder and without the development folder: a plain message", err)
         os.rename(models + ".away", models)
+
+        # 6. the switches removed 2026-12-23, which an older Nibbler app still passes: taken and ignored, one line each
+        gone = ["--k8-tma", "--no-k8-tma", "--qfuse", "--no-qfuse", "--pick-parts", "--no-pick-parts", "--sc5", "--no-sc5"]
+        props, _, out, err = serve(exe, gone, elsewhere)
+        check(props is not None, "the removed switches still start the server: " + " ".join(gone), out + err)
+        check(all(f"nibbler: ignored {g}: " in err for g in gone), "each has its \"ignored\" line in the start log", err)
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print("PASS" if failures == 0 else f"FAIL ({failures} checks)")

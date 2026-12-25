@@ -1,9 +1,11 @@
-// fattn.cu - the prompt path's causal attention (fattn.h) on the RTX 4070 Laptop GPU (sm_89): flash attention with
+// fattn.cu - the prompt path's causal attention (fattn.h), laid out for the RTX 4070 Laptop GPU (sm_89): flash attention with
 // FP16 mma.sync m16n8k16, FP32 sums and an online softmax in FP32. A CTA takes 8 prompt rows of one KV head and a
 // warp one row with its 16 query heads (the mma's 16 rows): every K/V tile in shared memory serves 128 query vectors,
 // and a warp's causal edge is a single key column. A short chunk over a long context splits its keys and combines.
 // It runs at the tensor pipe's FP32-sum rate (fattn_bench prints both); attn_prefill_pv16 sums P V in FP16 instead.
 // attn_prefill_k8 reads K as kv8 codes and sums Q K in int32 (s8 mma m16n8k32, Q split into two int8 parts).
+// attn_prefill_e4 (the N1X, whose tensor cores take a product of any depth at the same rate) has Q in one int8 part and
+// P and V in e4m3: half the tensor instructions.
 #include "src/nh/fattn/fattn.h"
 
 #include <algorithm>
@@ -30,8 +32,7 @@ constexpr int kSmem = kStages * 2 * kTileBytes;   // 64 KB: K and V tiles, doubl
 constexpr int kSplitBelow = 4 * kSMs;
 constexpr int kSplitTarget = 8 * kSMs;
 constexpr int kMinSplitTiles = 8;
-constexpr int kSlotFloats = kWarps * kGqa * kHeadDim;   // a split CTA's unnormalised O
-constexpr int kSlotMl = kWarps * kGqa;                  // and its (max, sum) per query vector
+constexpr int kSlotMl = kWarps * kGqa;                  // a split CTA's (max, sum) per query vector
 // log2(e) / sqrt(128): scores go straight into exp2
 constexpr float kScaleLog2 = static_cast<float>(1.4426950408889634 * 0.08838834764831845);
 
@@ -48,9 +49,10 @@ int split_count(int nrb, int tiles) {
     return std::max(1, std::min(want, tiles / kMinSplitTiles));
 }
 
-Plan make_plan(int n, int p0) {
+// w: prompt rows per CTA (kWarps, or a kernel's own)
+Plan make_plan(int n, int p0, int w = kWarps) {
     Plan p;
-    p.nrb = (n + kWarps - 1) / kWarps;
+    p.nrb = (n + w - 1) / w;
     const int tiles = (p0 + n - 1) / kBc + 1;   // of the row block that sees the most keys
     const int s = split_count(p.nrb, tiles);
     p.split_tiles = (tiles + s - 1) / s;
@@ -155,7 +157,7 @@ __global__ void kv8_append_kernel(const __half* __restrict__ qkv, int ldq, int p
     const uint32_t codes = kv8_quant_pair(x.x, x.y, scale);
     const size_t at = static_cast<size_t>(p0 + t) * kKVDim + g * 64 + 2 * lane;
     *reinterpret_cast<uint16_t*>((isv ? v8 : k8) + at) = static_cast<uint16_t>(codes);
-    if (isv || tk)
+    if (isv ? tv : tk)
         *reinterpret_cast<uint32_t*>((isv ? tv : tk) + at) = kv8_h2(codes, 0x4140u, scale | static_cast<uint32_t>(scale) << 16);
     if (lane == 0) (isv ? vs : ks)[static_cast<size_t>(p0 + t) * 4 + g] = scale;
 }
@@ -515,26 +517,342 @@ __global__ void __launch_bounds__(kThreads, 1) fattn_kernel(const Args a) {
     }
 }
 
+#ifdef NIBBLER_N1X
+// ---- attn_prefill_e4 (fattn.h): half the tensor work ----
+// This chip does the same number of tensor instructions a clock whatever their type (0.25 an SM), so what counts is
+// the depth of a product: Q K as int8 with one part a query vector's group (k32, 4 per 128 pairs instead of 8), P V as
+// e4m3 (k32 again). V comes as tiles of 64 keys written for it (v4_decode_rows): [128 dims][64 keys], a row a run of
+// k, so that ldmatrix gives B fragments as they are.
+
+constexpr int kE4Warps = 12, kE4Threads = kE4Warps * 32;            // prompt rows a CTA: three warps a scheduler
+constexpr int kE4K = kBc * kHeadDim, kE4V = kBc * kHeadDim;          // 8 KB of K codes, 8 KB of V a tile
+constexpr int kE4Stage = kE4K + kE4V + kBc * 4 + 16;                 // then K's scales and the V tile's
+constexpr int kE4Stages = 3, kE4Smem = kE4Stages * kE4Stage;
+
+__device__ __forceinline__ void mma32u(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.u8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void mma32e(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+// four values as e4m3 bytes 0..3
+__device__ __forceinline__ uint32_t e4m3x4(float a, float b, float c, float d) {
+    uint32_t r;
+    asm("{ .reg .b16 x, y; cvt.rn.satfinite.e4m3x2.f32 x, %2, %1; cvt.rn.satfinite.e4m3x2.f32 y, %4, %3; mov.b32 %0, {x, y}; }"
+        : "=r"(r) : "f"(a), "f"(b), "f"(c), "f"(d));
+    return r;
+}
+
+// The key (0..63) at byte b of a V row: the four score registers a lane holds of two tiles of 8 keys are one word of P.
+__device__ __forceinline__ int e4_key(int b) { return (b & ~15) + ((b >> 2) & 3) * 2 + (b & 1) + ((b >> 1) & 1) * 8; }
+
+// A block per tile and head: e4m3 of code * 2^e / 2^(the tile's largest e), and that e. Keys from p1 on are zeros.
+__global__ void __launch_bounds__(256) v4_decode_kernel(const uint8_t* __restrict__ v8, const uint16_t* __restrict__ vs,
+                                                        int tile0, int p1, uint8_t* __restrict__ v4, float* __restrict__ v4s) {
+    const int g = blockIdx.x & 1, ti = tile0 + static_cast<int>(blockIdx.x >> 1), kb = ti * kBc, lane = threadIdx.x & 31;
+    const int keys = min(kBc, p1 - kb);
+    uint32_t mx = 0;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int key = 2 * lane + i;
+        if (key < keys) {
+            const uint16_t* const s = vs + static_cast<size_t>(kb + key) * 4 + 2 * g;
+            mx = max(mx, max(static_cast<uint32_t>(s[0]), static_cast<uint32_t>(s[1])));   // positive FP16: ordered as bits
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    const float top = fmaxf(__half2float(__ushort_as_half(static_cast<unsigned short>(mx))), 0x1p-24f), inv = 1.0f / top;
+    if (threadIdx.x == 0) v4s[ti * 2 + g] = log2f(top);
+    uint32_t* const out = reinterpret_cast<uint32_t*>(v4 + (static_cast<size_t>(ti) * 2 + g) * kE4V);
+    for (int w = threadIdx.x; w < kE4V / 4; w += blockDim.x) {
+        const int d = w >> 4, wd = w & 15;
+        float x[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int key = e4_key(wd * 4 + i);
+            x[i] = 0.0f;
+            if (key < keys) {
+                const size_t p = static_cast<size_t>(kb + key);
+                const int c = static_cast<int>(v8[p * kKVDim + g * kHeadDim + d]) - 128;
+                x[i] = static_cast<float>(c) * (__half2float(__ushort_as_half(vs[p * 4 + 2 * g + (d >> 6)])) * inv);
+            }
+        }
+        out[d * 16 + (wd ^ (((d >> 1) & 3) << 2))] = e4m3x4(x[0], x[1], x[2], x[3]);   // 8 rows of an ldmatrix in 8 bank groups
+    }
+}
+
+struct ArgsE4 {
+    Args a;
+    const uint8_t* v4;
+    const float* v4s;
+};
+
+// The tiles, rows and causal edge of fattn_kernel. O and L are sums of P 2^u: u moves, and the sums with it, only when
+// a tile's largest P (V's scale taken in) would leave the part of e4m3's range where the smaller ones still count,
+// which is seldom, so most tiles add to O in the products themselves. One barrier a tile: it says that tile ti is in
+// and that no warp reads tile ti - 2 any more, whose place takes tile ti + 1.
+// It runs at 63 % of the tensor pipe's rate; memory does not hold it back (2 GB read from DRAM in 142 ms). Slower or no
+// faster (2026-12-25, 8,192 rows after 122,880, 274 M cycles): two tiles a barrier 273; a barrier between Q K and P V,
+// so that warps do not mix product types (which costs the pipe a third of its rate), 283 on top of the last form here;
+// P as u8 and V as s8, one product type, 297 to 323; exponentials straight after each score with the last tile's u and
+// a second pass where that u does not fit: 267 on random keys, but 23 to 30 % slower on real text, where it seldom fits.
+__global__ void __launch_bounds__(kE4Threads, 1) fattn_e4_kernel(const ArgsE4 ae) {
+    const Args& a = ae.a;
+    extern __shared__ __align__(128) uint8_t smem[];
+    const int g = blockIdx.x & 1;
+    const int rb = a.nrb - 1 - static_cast<int>(blockIdx.x >> 1);
+    const int split = blockIdx.y;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r0 = rb * kE4Warps;
+    const int rows = min(kE4Warps, a.n - r0);
+    const int last = a.p0 + r0 + rows - 1;
+    const int t_beg = split * a.split_tiles;
+    const int t_end = min(last / kBc + 1, t_beg + a.split_tiles);
+    const int kend = min(last + 1, t_end * kBc);
+    const size_t slot = (static_cast<size_t>(g) * a.splits + split) * a.nrb + rb;
+    if (t_beg >= t_end) {
+        if (threadIdx.x < kE4Warps * kGqa) a.ml[slot * (kE4Warps * kGqa) + threadIdx.x] = make_float2(neg_inf(), 0.0f);
+        return;
+    }
+    const int t = r0 + min(warp, rows - 1), pos = a.p0 + t;
+    const int gr = lane >> 2, c2 = (lane & 3) * 2, mi = lane >> 3, r8 = lane & 7;
+
+    const uint32_t sbase = smem_u32(smem);
+    auto load_tile = [&](int ti, int st) {
+        const uint32_t sk = sbase + st * kE4Stage, sv = sk + kE4K, ss = sv + kE4V;
+        const int kb = ti * kBc;
+#pragma unroll
+        for (int i = 0; i < (kE4K / 16 + kE4Threads - 1) / kE4Threads; ++i) {
+            const int id = threadIdx.x + i * kE4Threads, r = id >> 3, ch = id & 7, key = kb + r;
+            if (id >= kE4K / 16) break;
+            const bool ok = key < kend;
+            cp_async16(sk + r * kHeadDim + ((ch ^ (r & 7)) << 4),
+                       a.k8 + static_cast<size_t>(ok ? key : 0) * kKVDim + g * kHeadDim + ch * 16, ok);
+            cp_async16(sv + id * 16, ae.v4 + (static_cast<size_t>(ti) * 2 + g) * kE4V + id * 16, true);
+        }
+        if (threadIdx.x < kBc) {
+            const int key = kb + threadIdx.x;
+            const bool ok = key < kend;
+            cp_async4(ss + threadIdx.x * 4, a.ks + static_cast<size_t>(ok ? key : 0) * 4 + 2 * g, ok);
+        } else if (threadIdx.x == kBc) {
+            cp_async4(ss + kBc * 4, ae.v4s + ti * 2 + g, true);
+        }
+        cp_commit();
+    };
+    load_tile(t_beg, 0);
+
+    // Q as int8 A fragments (k-step kd: dims 32 kd ..); per row its scale (times log2(e) / sqrt(128): scores go
+    // straight into exp2) and, for K's two groups of dims, -128 times the sum of its codes, which takes the + 128 of
+    // K's codes out again
+    uint32_t qa[4][4];
+    float qs[2];
+    int qb[2][2];
+    {
+        const __half* q = a.qkv + static_cast<size_t>(t) * a.ldq + g * kGqa * kHeadDim;
+        const int t4 = (lane & 3) * 4;
+#pragma unroll
+        for (int rr = 0; rr < 2; ++rr) {
+            float v[4][2][4], mx = 0.0f;   // [k-step][dims +0 / +16][4]
+#pragma unroll
+            for (int kd = 0; kd < 4; ++kd)
+#pragma unroll
+                for (int hf = 0; hf < 2; ++hf) {
+                    const uint2 w = *reinterpret_cast<const uint2*>(q + (gr + 8 * rr) * kHeadDim + 32 * kd + 16 * hf + t4);
+                    const float2 x0 = h2_float2(w.x), x1 = h2_float2(w.y);
+                    v[kd][hf][0] = x0.x, v[kd][hf][1] = x0.y, v[kd][hf][2] = x1.x, v[kd][hf][3] = x1.y;
+                    mx = fmaxf(mx, fmaxf(fmaxf(fabsf(x0.x), fabsf(x0.y)), fmaxf(fabsf(x1.x), fabsf(x1.y))));
+                }
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+            const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
+            qs[rr] = mx * (kScaleLog2 / 127.0f);
+#pragma unroll
+            for (int gg = 0; gg < 2; ++gg) {
+                int sum = 0;
+#pragma unroll
+                for (int kd = 2 * gg; kd < 2 * gg + 2; ++kd)
+#pragma unroll
+                    for (int hf = 0; hf < 2; ++hf) {
+                        int c[4];
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) c[e] = __float2int_rn(v[kd][hf][e] * inv), sum += c[e];
+                        qa[kd][rr + 2 * hf] = pack_s8(c[0], c[1], c[2], c[3]);
+                    }
+                sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+                sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+                qb[rr][gg] = -128 * sum;
+            }
+        }
+    }
+
+    float o[16][4];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
+    float m0 = neg_inf(), m1 = neg_inf(), l0 = 0.0f, l1 = 0.0f;   // rows gr and gr + 8: the largest score, L
+    float u0 = neg_inf(), u1 = neg_inf();                         // P's exponent shift per row (+ s: log2 of its e4m3)
+    const uint32_t k_off = ((mi >> 1) * 8 + r8) * kHeadDim;
+    const uint32_t v_off = ((mi >> 1) * 8 + r8) * kBc, xv = (r8 >> 1) & 3;
+
+    int st = 0;
+    for (int ti = t_beg; ti < t_end; ++ti) {
+        cp_wait<0>();
+        __syncthreads();
+        const int next = st == kE4Stages - 1 ? 0 : st + 1;
+        if (ti + 1 < t_end) load_tile(ti + 1, next);
+        const uint32_t sk = sbase + st * kE4Stage, sv = sk + kE4K;
+        const uint8_t* const ss = smem + st * kE4Stage + kE4K + kE4V;
+        st = next;
+
+        float s[8][4];
+#pragma unroll
+        for (int np = 0; np < 4; ++np) {
+            const uint2 sca = *reinterpret_cast<const uint2*>(ss + (16 * np + c2) * 4);
+            const uint2 scb = *reinterpret_cast<const uint2*>(ss + (16 * np + 8 + c2) * 4);
+#pragma unroll
+            for (int gg = 0; gg < 2; ++gg) {
+                int ha[4] = {qb[0][gg], qb[0][gg], qb[1][gg], qb[1][gg]}, hb[4] = {qb[0][gg], qb[0][gg], qb[1][gg], qb[1][gg]};
+#pragma unroll
+                for (int k2 = 0; k2 < 2; ++k2) {
+                    const int kd = 2 * gg + k2;
+                    uint32_t b0, b1, b2, b3;
+                    ldsm_x4(b0, b1, b2, b3, sk + k_off + np * 16 * kHeadDim + (((2 * kd + (mi & 1)) ^ r8) << 4));
+                    mma32u(ha, qa[kd], b0, b1);
+                    mma32u(hb, qa[kd], b2, b3);
+                }
+                auto sc = [&](uint32_t w) { return __half2float(__ushort_as_half(static_cast<unsigned short>(w >> (16 * gg)))); };
+                const float e0 = sc(sca.x), e1 = sc(sca.y), e2 = sc(scb.x), e3 = sc(scb.y);
+                auto put = [&](float& d, float f, int h) { d = gg ? __fmaf_rn(f, static_cast<float>(h), d) : f * static_cast<float>(h); };
+                put(s[2 * np][0], e0, ha[0]), put(s[2 * np][1], e1, ha[1]);
+                put(s[2 * np][2], e0, ha[2]), put(s[2 * np][3], e1, ha[3]);
+                put(s[2 * np + 1][0], e2, hb[0]), put(s[2 * np + 1][1], e3, hb[1]);
+                put(s[2 * np + 1][2], e2, hb[2]), put(s[2 * np + 1][3], e3, hb[3]);
+            }
+        }
+        const int kb = ti * kBc;
+        if (kb + kBc - 1 > pos) {   // the causal edge
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+#pragma unroll
+                for (int e = 0; e < 2; ++e)
+                    if (kb + 8 * j + c2 + e > pos) s[j][e] = s[j][2 + e] = neg_inf();
+        }
+        float mx0 = neg_inf(), mx1 = neg_inf();
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            mx0 = fmaxf(mx0, fmaxf(s[j][0], s[j][1]));
+            mx1 = fmaxf(mx1, fmaxf(s[j][2], s[j][3]));
+        }
+        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
+        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
+        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
+        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
+        mx0 = mx0 == neg_inf() ? mx0 : mx0 * qs[0], mx1 = mx1 == neg_inf() ? mx1 : mx1 * qs[1];   // qs may be 0
+        // P 2^u, the tile's V scale taken in, has to stay below e4m3's 448; it may fall to 2^-3 before the sums move
+        // to a finer unit (values 6 binades below are then lost: a tile's share of 2^-9 at most), and a tile 2^-24
+        // below the largest so far counts for nothing.
+        const float lv = *reinterpret_cast<const float*>(ss + kBc * 4);
+        m0 = fmaxf(m0, mx0), m1 = fmaxf(m1, mx1);
+        const float t0 = mx0 + lv + u0, t1 = mx1 + lv + u1;   // log2 of the tile's largest P 2^u; first tile: -inf or NaN
+        const bool n0 = mx0 > neg_inf() && (!(t0 >= -3.0f) || t0 > 8.75f) && mx0 > m0 - 24.0f;
+        const bool n1 = mx1 > neg_inf() && (!(t1 >= -3.0f) || t1 > 8.75f) && mx1 > m1 - 24.0f;
+        if (__any_sync(0xffffffffu, n0 || n1)) {
+            const float w0 = n0 ? 8.0f - mx0 - lv : u0, w1 = n1 ? 8.0f - mx1 - lv : u1;
+            const float g0 = n0 && l0 > 0.0f ? ex2(w0 - u0) : 1.0f, g1 = n1 && l1 > 0.0f ? ex2(w1 - u1) : 1.0f;
+            u0 = w0, u1 = w1;
+            l0 *= g0, l1 *= g1;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) o[j][0] *= g0, o[j][1] *= g0, o[j][2] *= g1, o[j][3] *= g1;
+        }
+        const float x0 = u0 == neg_inf() ? 0.0f : u0 + lv, x1 = u1 == neg_inf() ? 0.0f : u1 + lv;   // no key yet: s is -inf
+        const float q0 = fmaxf(qs[0], 1e-30f), q1 = fmaxf(qs[1], 1e-30f);
+        float rs0 = 0.0f, rs1 = 0.0f;
+        uint32_t pa[2][4];   // P as A fragments
+#pragma unroll
+        for (int m2 = 0; m2 < 2; ++m2)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int j = 4 * m2 + 2 * h;
+                float p[2][4];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    p[0][e] = ex2(__fmaf_rn(s[j + (e >> 1)][e & 1], q0, x0));
+                    p[1][e] = ex2(__fmaf_rn(s[j + (e >> 1)][2 + (e & 1)], q1, x1));
+                }
+                rs0 += (p[0][0] + p[0][1]) + (p[0][2] + p[0][3]);
+                rs1 += (p[1][0] + p[1][1]) + (p[1][2] + p[1][3]);
+                pa[m2][2 * h] = e4m3x4(p[0][0], p[0][1], p[0][2], p[0][3]);
+                pa[m2][2 * h + 1] = e4m3x4(p[1][0], p[1][1], p[1][2], p[1][3]);
+            }
+        const float iv = ex2(-lv);
+        l0 = __fmaf_rn(rs0, iv, l0);
+        l1 = __fmaf_rn(rs1, iv, l1);
+#pragma unroll
+        for (int m2 = 0; m2 < 2; ++m2)
+#pragma unroll
+            for (int dp = 0; dp < 8; ++dp) {
+                uint32_t v0, v1, v2, v3;
+                ldsm_x4(v0, v1, v2, v3, sv + v_off + dp * 16 * kBc + (((2 * m2 + (mi & 1)) ^ xv) << 4));
+                mma32e(o[2 * dp], pa[m2], v0, v1);
+                mma32e(o[2 * dp + 1], pa[m2], v2, v3);
+            }
+    }
+
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+    if (warp >= rows) return;
+    if (a.splits == 1) {
+        const float i0 = 1.0f / l0, i1 = 1.0f / l1;
+        __half* out = a.out + static_cast<size_t>(t) * a.ldo + (g * kGqa + gr) * kHeadDim + c2;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            *reinterpret_cast<__half2*>(out + 8 * j) = __floats2half2_rn(o[j][0] * i0, o[j][1] * i0);
+            *reinterpret_cast<__half2*>(out + 8 * kHeadDim + 8 * j) = __floats2half2_rn(o[j][2] * i1, o[j][3] * i1);
+        }
+    } else {
+        float* p = a.part + (slot * kE4Warps + warp) * kGqa * kHeadDim + gr * kHeadDim + c2;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            *reinterpret_cast<float2*>(p + 8 * j) = make_float2(o[j][0], o[j][1]);
+            *reinterpret_cast<float2*>(p + 8 * kHeadDim + 8 * j) = make_float2(o[j][2], o[j][3]);
+        }
+        if ((lane & 3) == 0) {
+            float2* ml = a.ml + (slot * kE4Warps + warp) * kGqa + gr;
+            // u is -inf without a key in this range: -u would be the largest of the ranges, and combine_kernel's sums NaN
+            ml[0] = make_float2(l0 > 0.0f ? -u0 : neg_inf(), l0);
+            ml[8] = make_float2(l1 > 0.0f ? -u1 : neg_inf(), l1);
+        }
+    }
+}
+#endif
+
 // One warp per (row, head): merges the key ranges' partial sums, 4 dims per lane.
+template <int kW>
 __global__ void __launch_bounds__(256) combine_kernel(const Args a) {
     const int w = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) >> 5), lane = threadIdx.x & 31;
     if (w >= a.n * kQHeads) return;
     const int t = w / kQHeads, h = w % kQHeads, g = h / kGqa, i = h % kGqa;
-    const int rb = t / kWarps, wr = t % kWarps;
+    const int rb = t / kW, wr = t % kW;
     float mx = neg_inf();
     for (int s = 0; s < a.splits; ++s) {
         const size_t slot = (static_cast<size_t>(g) * a.splits + s) * a.nrb + rb;
-        mx = fmaxf(mx, a.ml[(slot * kWarps + wr) * kGqa + i].x);
+        mx = fmaxf(mx, a.ml[(slot * kW + wr) * kGqa + i].x);
     }
     float l = 0.0f;
     float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     for (int s = 0; s < a.splits; ++s) {
         const size_t slot = (static_cast<size_t>(g) * a.splits + s) * a.nrb + rb;
-        const float2 ml = a.ml[(slot * kWarps + wr) * kGqa + i];
+        const float2 ml = a.ml[(slot * kW + wr) * kGqa + i];
         if (ml.y == 0.0f) continue;   // no key of this range for this row (its O was not written)
         const float f = ex2(ml.x - mx);
         l = __fmaf_rn(ml.y, f, l);
-        const float4 v = *reinterpret_cast<const float4*>(a.part + ((slot * kWarps + wr) * kGqa + i) * kHeadDim + lane * 4);
+        const float4 v = *reinterpret_cast<const float4*>(a.part + ((slot * kW + wr) * kGqa + i) * kHeadDim + lane * 4);
         acc.x = __fmaf_rn(v.x, f, acc.x);
         acc.y = __fmaf_rn(v.y, f, acc.y);
         acc.z = __fmaf_rn(v.z, f, acc.z);
@@ -546,7 +864,28 @@ __global__ void __launch_bounds__(256) combine_kernel(const Args a) {
     out[1] = __floats2half2_rn(acc.z * inv, acc.w * inv);
 }
 
-size_t slot_bytes() { return static_cast<size_t>(kSlotFloats) * sizeof(float) + static_cast<size_t>(kSlotMl) * sizeof(float2); }
+// A split CTA's partial result: its unnormalised O and a (max, sum) per query vector.
+size_t slot_floats(int w) { return static_cast<size_t>(w) * kGqa * kHeadDim; }
+size_t slot_bytes(int w) { return slot_floats(w) * sizeof(float) + static_cast<size_t>(w) * kGqa * sizeof(float2); }
+
+// The launch's plan and arguments but for K and V, and how many partial results its key split leaves (0: no split).
+Args make_args(const Plan& pl, const __half* qkv, int ldq, int p0, int n, __half* out, int ldo, void* scratch, size_t* slots,
+               int w = kWarps) {
+    *slots = pl.splits > 1 ? static_cast<size_t>(kKVHeads) * pl.splits * pl.nrb : 0;
+    Args a{};
+    a.qkv = qkv;
+    a.out = out;
+    a.part = static_cast<float*>(scratch);
+    a.ml = *slots ? reinterpret_cast<float2*>(a.part + *slots * slot_floats(w)) : nullptr;
+    a.ldq = ldq;
+    a.ldo = ldo;
+    a.p0 = p0;
+    a.n = n;
+    a.nrb = pl.nrb;
+    a.splits = pl.splits;
+    a.split_tiles = pl.split_tiles;
+    return a;
+}
 
 void launch(const __half* qkv, int ldq, const __half* kc, const uint8_t* k8, const uint16_t* ks, const __half* vc,
             int p0, int n, __half* out, int ldo, void* scratch, bool pv16, cudaStream_t s) {
@@ -559,23 +898,12 @@ void launch(const __half* qkv, int ldq, const __half* kc, const uint8_t* k8, con
     }();
     (void)smem_set;
     const Plan pl = make_plan(n, p0);
-    const size_t slots = pl.splits > 1 ? static_cast<size_t>(kKVHeads) * pl.splits * pl.nrb : 0;
-    Args a{};
-    a.qkv = qkv;
+    size_t slots;
+    Args a = make_args(pl, qkv, ldq, p0, n, out, ldo, scratch, &slots);
     a.kc = kc;
     a.k8 = k8;
     a.ks = ks;
     a.vc = vc;
-    a.out = out;
-    a.part = static_cast<float*>(scratch);
-    a.ml = slots ? reinterpret_cast<float2*>(a.part + slots * kSlotFloats) : nullptr;
-    a.ldq = ldq;
-    a.ldo = ldo;
-    a.p0 = p0;
-    a.n = n;
-    a.nrb = pl.nrb;
-    a.splits = pl.splits;
-    a.split_tiles = pl.split_tiles;
     const dim3 grid(pl.nrb * kKVHeads, pl.splits);
     if (k8)
         fattn_kernel<true, true><<<grid, kThreads, kSmem, s>>>(a);
@@ -583,7 +911,7 @@ void launch(const __half* qkv, int ldq, const __half* kc, const uint8_t* k8, con
         fattn_kernel<true, false><<<grid, kThreads, kSmem, s>>>(a);
     else
         fattn_kernel<false, false><<<grid, kThreads, kSmem, s>>>(a);
-    if (slots) combine_kernel<<<(n * kQHeads * 32 + 255) / 256, 256, 0, s>>>(a);
+    if (slots) combine_kernel<kWarps><<<(n * kQHeads * 32 + 255) / 256, 256, 0, s>>>(a);
 }
 
 }  // namespace
@@ -619,17 +947,44 @@ void attn_prefill_k8(const __half* qkv, int ldq, const uint8_t* k8, const uint16
     launch(qkv, ldq, nullptr, k8, ks, vc, p0, n, out, ldo, scratch, true, s);
 }
 
+#ifdef NIBBLER_N1X
+void v4_decode_rows(const uint8_t* v8, const uint16_t* vs, int p0, int p1, uint8_t* v4, float* v4s, cudaStream_t s) {
+    const int t0 = p0 / kBc, t1 = (p1 + kBc - 1) / kBc;
+    if (p1 > p0) v4_decode_kernel<<<(t1 - t0) * kKVHeads, 256, 0, s>>>(v8, vs, t0, p1, v4, v4s);
+}
+
+void attn_prefill_e4(const __half* qkv, int ldq, const uint8_t* k8, const uint16_t* ks, const uint8_t* v4, const float* v4s,
+                     int p0, int n, __half* out, int ldo, void* scratch, cudaStream_t s) {
+    if (n <= 0) return;
+    static const cudaError_t smem_set = cudaFuncSetAttribute(fattn_e4_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kE4Smem);
+    (void)smem_set;
+    const Plan pl = make_plan(n, p0, kE4Warps);
+    size_t slots;
+    ArgsE4 a{make_args(pl, qkv, ldq, p0, n, out, ldo, scratch, &slots, kE4Warps), v4, v4s};
+    a.a.k8 = k8;
+    a.a.ks = ks;
+    fattn_e4_kernel<<<dim3(pl.nrb * kKVHeads, pl.splits), kE4Threads, kE4Smem, s>>>(a);
+    if (slots) combine_kernel<kE4Warps><<<(n * kQHeads * 32 + 255) / 256, 256, 0, s>>>(a.a);
+}
+#endif
+
 size_t attn_prefill_scratch(int max_n, int max_ctx) {
     // The most splits for n rows come with the longest context (p0 = max_ctx - n); a chunk with fewer keys never
     // splits more (split_count grows with the tiles).
     size_t most = 0;
     const int tiles = (max_ctx - 1) / kBc + 1;
-    for (int n = 1; n <= max_n && n <= max_ctx; ++n) {
-        const int nrb = (n + kWarps - 1) / kWarps;
-        if (kKVHeads * nrb >= kSplitBelow) break;
-        const int sp = split_count(nrb, tiles);
-        if (sp > 1) most = std::max(most, static_cast<size_t>(kKVHeads) * sp * nrb * slot_bytes());
-    }
+    auto widest = [&](int w) {   // w: a kernel's prompt rows per CTA
+        for (int n = 1; n <= max_n && n <= max_ctx; ++n) {
+            const int nrb = (n + w - 1) / w;
+            if (kKVHeads * nrb >= kSplitBelow) break;
+            const int sp = split_count(nrb, tiles);
+            if (sp > 1) most = std::max(most, static_cast<size_t>(kKVHeads) * sp * nrb * slot_bytes(w));
+        }
+    };
+    widest(kWarps);
+#ifdef NIBBLER_N1X
+    widest(kE4Warps);
+#endif
     return most;
 }
 

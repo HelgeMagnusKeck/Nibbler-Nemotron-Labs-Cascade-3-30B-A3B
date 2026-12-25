@@ -2,7 +2,8 @@
 // chunk), causal attention of fresh prompts and of chunks after a filled cache, chunks that are not a multiple of the
 // 8-row block, single rows on and beside tile edges, key splits, flat (q ~ N(0,1)) and peaked (q ~ N(0,36)) softmax,
 // for attn_prefill (FP32 sums), attn_prefill_pv16 (FP16 sums of P V, twice the tolerance) and attn_prefill_k8 (K as
-// kv8 codes, Q K in int32; against the reference on the decoded K, pv16's tolerance). Unwritten cache rows
+// kv8 codes, Q K in int32; against the reference on the decoded K, pv16's tolerance); on the N1X attn_prefill_e4 with
+// v4_decode_rows (against the reference on decoded K and V, a wide tolerance a value and 6 % RMS). Unwritten cache rows
 // hold NaN, so a read past the chunk shows. kv8 (src/nh/kv8.cuh): kv8_append_rows' codes, scales and decoded rows
 // and kv8_decode_rows' rows bit-equal to a CPU quantiser of the same form, nothing written past the chunk. Prints
 // every case; exits 0 when all pass.
@@ -38,9 +39,17 @@ constexpr int kMaxCtx = 70000;
 constexpr int kMaxN = 8192;
 // |err| <= atol + rtol |ref|: fp16 output rounding is 4.9e-4 |ref|, P in fp16 adds about as much; FP16 sums of P V
 // (attn_prefill_pv16) double the error.
+#ifdef NIBBLER_N1X
+// attn_prefill_e4 rounds Q to 8 bits and P and V to e4m3 (3 bits after the point): V ~ N(0,1), so an output of a
+// peaked softmax can be off by a sixteenth of a value of 3-4 and, with q ~ N(0,36), by the scores' own rounding.
+constexpr int kVariants = 4;
+constexpr double kAtol[kVariants] = {1e-3, 2e-3, 2e-3, 2.5e-1}, kRtol[kVariants] = {2e-3, 4e-3, 4e-3, 1e-1};
+constexpr const char* kName[kVariants] = {"f32", "pv16", "k8", "e4"};
+#else
 constexpr int kVariants = 3;
 constexpr double kAtol[kVariants] = {1e-3, 2e-3, 2e-3}, kRtol[kVariants] = {2e-3, 4e-3, 4e-3};
 constexpr const char* kName[kVariants] = {"f32", "pv16", "k8"};
+#endif
 
 struct Rng {
     uint64_t s;
@@ -95,6 +104,7 @@ struct Dev {
 
 struct Stat {
     double max_abs = 0, max_rel = 0, worst = 0;   // worst: max |err| / tolerance
+    double e2 = 0, r2 = 0;                        // sums of squares: the RMS error
     long bad = 0;
     void add(double ref, double got, int v) {
         const double err = std::fabs(got - ref), tol = kAtol[v] + kRtol[v] * std::fabs(ref);
@@ -102,11 +112,13 @@ struct Stat {
         max_abs = std::max(max_abs, std::isnan(err) ? 1e30 : err);
         if (std::fabs(ref) >= 0.1) max_rel = std::max(max_rel, std::isnan(err) ? 1e30 : err / std::fabs(ref));
         worst = std::max(worst, std::isnan(err) ? 1e30 : err / tol);
+        e2 += err * err, r2 += ref * ref;
     }
     void merge(const Stat& o) {
         max_abs = std::max(max_abs, o.max_abs);
         max_rel = std::max(max_rel, o.max_rel);
         worst = std::max(worst, o.worst);
+        e2 += o.e2, r2 += o.r2;
         bad += o.bad;
     }
 };
@@ -138,6 +150,8 @@ void kv8_row(const float* x, uint8_t* codes, uint16_t* scales, uint16_t* dec) {
 struct Dev8 {
     uint8_t *k8, *v8;
     uint16_t *ks, *vs;
+    uint8_t* v4;   // attn_prefill_e4's V
+    float* v4s;
 };
 
 // Returns the number of failed checks (0..3: one per entry point).
@@ -169,17 +183,30 @@ int run_case(const Case& c, const Dev& d, const Dev8& d8, uint64_t seed) {
     // k8: every K row as kv8 codes and scales (the rows past ctx all 0xFF: a NaN scale if read)
     std::vector<uint8_t> k8(static_cast<size_t>(ctx) * kKV);
     std::vector<uint16_t> k8s(static_cast<size_t>(ctx) * 4), kdec(k8.size());
+    std::vector<uint8_t> v8(k8.size());   // V the same way (attn_prefill_e4)
+    std::vector<uint16_t> v8s(k8s.size()), vdec(k8.size());
     {
         std::vector<float> row(kKV);
         for (int p = 0; p < ctx; ++p) {
             for (int i = 0; i < kKV; ++i) row[i] = h_float(kh[static_cast<size_t>(p) * kKV + i]);
             kv8_row(row.data(), &k8[static_cast<size_t>(p) * kKV], &k8s[static_cast<size_t>(p) * 4], &kdec[static_cast<size_t>(p) * kKV]);
+            for (int i = 0; i < kKV; ++i) row[i] = h_float(vh[static_cast<size_t>(p) * kKV + i]);
+            kv8_row(row.data(), &v8[static_cast<size_t>(p) * kKV], &v8s[static_cast<size_t>(p) * 4], &vdec[static_cast<size_t>(p) * kKV]);
         }
     }
     CK(cudaMemset(d8.k8, 0xFF, static_cast<size_t>(kMaxCtx) * kKV));
     CK(cudaMemset(d8.ks, 0xFF, static_cast<size_t>(kMaxCtx) * 8));
     CK(cudaMemcpy(d8.k8, k8.data(), k8.size(), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(d8.ks, k8s.data(), k8s.size() * 2, cudaMemcpyHostToDevice));
+#ifdef NIBBLER_N1X
+    CK(cudaMemset(d8.v8, 0xFF, static_cast<size_t>(kMaxCtx) * kKV));
+    CK(cudaMemset(d8.vs, 0xFF, static_cast<size_t>(kMaxCtx) * 8));
+    CK(cudaMemcpy(d8.v8, v8.data(), v8.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d8.vs, v8s.data(), v8s.size() * 2, cudaMemcpyHostToDevice));
+    CK(cudaMemset(d8.v4, 0xFF, fp4::nh::v4_bytes(kMaxCtx)));   // NaNs: a place left out shows
+    fp4::nh::v4_decode_rows(d8.v8, d8.vs, 0, c.p0, d8.v4, d8.v4s, nullptr);   // the prefix, then the chunk
+    fp4::nh::v4_decode_rows(d8.v8, d8.vs, c.p0, ctx, d8.v4, d8.v4s, nullptr);
+#endif
     std::vector<uint16_t> og[kVariants];
     for (int v = 0; v < kVariants; ++v) {
         CK(cudaMemset(d.out, 0xFF, out_bytes));
@@ -187,8 +214,12 @@ int run_case(const Case& c, const Dev& d, const Dev8& d8, uint64_t seed) {
             fp4::nh::attn_prefill(d.qkv, kLdq, d.kc, d.vc, c.p0, c.n, d.out, kLdo, d.scratch, nullptr);
         else if (v == 1)
             fp4::nh::attn_prefill_pv16(d.qkv, kLdq, d.kc, d.vc, c.p0, c.n, d.out, kLdo, d.scratch, nullptr);
-        else
+        else if (v == 2)
             fp4::nh::attn_prefill_k8(d.qkv, kLdq, d8.k8, d8.ks, d.vc, c.p0, c.n, d.out, kLdo, d.scratch, nullptr);
+#ifdef NIBBLER_N1X
+        else
+            fp4::nh::attn_prefill_e4(d.qkv, kLdq, d8.k8, d8.ks, d8.v4, d8.v4s, c.p0, c.n, d.out, kLdo, d.scratch, nullptr);
+#endif
         CK(cudaGetLastError());
         og[v].resize(static_cast<size_t>(c.n) * kLdo);
         CK(cudaMemcpy(og[v].data(), d.out, og[v].size() * 2, cudaMemcpyDeviceToHost));
@@ -202,7 +233,8 @@ int run_case(const Case& c, const Dev& d, const Dev8& d8, uint64_t seed) {
                      std::memcmp(vg.data(), vh.data(), vh.size() * 2) == 0;
     for (int i = 0; i < kKV; ++i)
         append_ok = append_ok && kg[static_cast<size_t>(ctx) * kKV + i] == 0xFFFF && vg[static_cast<size_t>(ctx) * kKV + i] == 0xFFFF;
-    bool pad_ok[kVariants] = {true, true, true};
+    bool pad_ok[kVariants];
+    std::fill(pad_ok, pad_ok + kVariants, true);
     for (int v = 0; v < kVariants; ++v)
         for (int t = 0; t < c.n; ++t)
             for (int i = kQ; i < kLdo; ++i) pad_ok[v] = pad_ok[v] && og[v][static_cast<size_t>(t) * kLdo + i] == 0xFFFF;
@@ -219,17 +251,18 @@ int run_case(const Case& c, const Dev& d, const Dev8& d8, uint64_t seed) {
         rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
     }
 
-    std::vector<float> kf(kh.size()), vf(vh.size()), kdf(kh.size());
+    std::vector<float> kf(kh.size()), vf(vh.size()), kdf(kh.size()), vdf(vh.size());
     for (size_t i = 0; i < kh.size(); ++i) {
         kf[i] = h_float(kh[i]);
         vf[i] = h_float(vh[i]);
         kdf[i] = h_float(kdec[i]);
+        vdf[i] = h_float(vdec[i]);
     }
     std::vector<Stat> st[kVariants];
     for (auto& x : st) x.resize(rows.size());
     parallel_for(static_cast<int>(rows.size()), [&](int ri) {
         const int t = rows[ri], pos = c.p0 + t;
-        std::vector<double> s(static_cast<size_t>(pos) + 1), o(kDim);
+        std::vector<double> s(static_cast<size_t>(pos) + 1), o(kDim), od(kDim);   // od: with the decoded V (e4)
         std::vector<float> q(kDim);
         for (int h = 0; h < kHeads; ++h)
           for (int kv = 0; kv < 2; ++kv) {   // 0: the FP16 K (f32, pv16), 1: the decoded kv8 K (k8)
@@ -251,26 +284,31 @@ int run_case(const Case& c, const Dev& d, const Dev8& d8, uint64_t seed) {
             }
             double l = 0;
             std::fill(o.begin(), o.end(), 0.0);
+            std::fill(od.begin(), od.end(), 0.0);
+            const bool e4 = kv && kVariants > 3;
             for (int j = 0; j <= pos; ++j) {
                 const double e = std::exp(s[j] - mx);
                 l += e;
                 const float* vr = vf.data() + static_cast<size_t>(j) * kKV + g * kDim;
                 for (int dd = 0; dd < kDim; ++dd) o[dd] += e * vr[dd];
+                const float* vdr = vdf.data() + static_cast<size_t>(j) * kKV + g * kDim;
+                for (int dd = 0; e4 && dd < kDim; ++dd) od[dd] += e * vdr[dd];
             }
             for (int dd = 0; dd < kDim; ++dd)
-                for (int v = kv ? 2 : 0; v < (kv ? 3 : 2); ++v)
-                    st[v][ri].add(o[dd] / l, h_float(og[v][static_cast<size_t>(t) * kLdo + h * kDim + dd]), v);
+                for (int v = kv ? 2 : 0; v < (kv ? kVariants : 2); ++v)
+                    st[v][ri].add((v == 3 ? od : o)[dd] / l, h_float(og[v][static_cast<size_t>(t) * kLdo + h * kDim + dd]), v);
           }
     });
     int failed = 0;
     for (int v = 0; v < kVariants; ++v) {
         Stat all;
         for (const Stat& x : st[v]) all.merge(x);
-        const bool ok = append_ok && pad_ok[v] && all.bad == 0;
+        const double rms = std::sqrt(all.e2 / std::max(all.r2, 1e-300));
+        const bool ok = append_ok && pad_ok[v] && all.bad == 0 && (v < 3 || rms < 0.06);
         failed += ok ? 0 : 1;
-        std::printf("%-4s p0 %6d  n %5d  q*%-3g rows %5zu  max abs %.2e  max rel %.2e  worst/tol %.2f  append %s  pad %s"
+        std::printf("%-4s p0 %6d  n %5d  q*%-3g rows %5zu  max abs %.2e  max rel %.2e  RMS %.1e  worst/tol %.2f  append %s  pad %s"
                     "  %s  (%s)\n",
-                    kName[v], c.p0, c.n, static_cast<double>(c.qscale), rows.size(), all.max_abs, all.max_rel, all.worst,
+                    kName[v], c.p0, c.n, static_cast<double>(c.qscale), rows.size(), all.max_abs, all.max_rel, rms, all.worst,
                     append_ok ? "ok" : "BAD", pad_ok[v] ? "ok" : "BAD", ok ? "PASS" : "FAIL", c.what);
         if (all.bad)
             std::printf("     %ld of %zu values outside |err| <= %.0e + %.0e |ref|\n", all.bad, rows.size() * kQ, kAtol[v],
@@ -368,6 +406,10 @@ int main() {
     CK(cudaMalloc(&d8.v8, static_cast<size_t>(kMaxCtx) * kKV));
     CK(cudaMalloc(&d8.ks, static_cast<size_t>(kMaxCtx) * 8));
     CK(cudaMalloc(&d8.vs, static_cast<size_t>(kMaxCtx) * 8));
+#ifdef NIBBLER_N1X
+    CK(cudaMalloc(&d8.v4, fp4::nh::v4_bytes(kMaxCtx)));
+    CK(cudaMalloc(&d8.v4s, fp4::nh::v4_scales(kMaxCtx) * 4));
+#endif
 
     const Case cases[] = {
         {0, 1, 1, 0, "one row, fresh prompt"},
@@ -382,6 +424,7 @@ int main() {
         {4096, 1, 6, 0, "one row, first key of a tile (split)"},
         {5000, 1, 1, 0, "one row after 5000 (split)"},
         {12345, 300, 6, 24, "300 rows after 12345 (split)"},
+        {0, 1000, 1, 0, "fresh, 1000 rows: rows with no key in a key range their block reads (split)"},
         {1000, 1000, 6, 48, "1000 rows after 1000"},
         {3000, 2049, 1, 48, "2049 rows after 3000"},
         {30000, 561, 1, 16, "561 rows after 30000 (split)"},
@@ -403,6 +446,8 @@ int main() {
     CK(cudaFree(d8.v8));
     CK(cudaFree(d8.ks));
     CK(cudaFree(d8.vs));
+    if (d8.v4) CK(cudaFree(d8.v4));
+    if (d8.v4s) CK(cudaFree(d8.v4s));
     CK(cudaFree(d.qkv));
     CK(cudaFree(d.kc));
     CK(cudaFree(d.vc));

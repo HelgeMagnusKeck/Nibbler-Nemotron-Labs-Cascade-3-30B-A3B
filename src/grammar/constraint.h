@@ -10,8 +10,8 @@
 
 namespace fp4::grammar {
 
-inline constexpr int kVocab = 248320;                    // Qwen4's ids (src/text/tokenizer.h vocab_size)
-inline constexpr int kMaskWords = (kVocab + 31) / 32;    // 7,760: one bit per id, bit (id & 31) of word (id >> 5)
+inline constexpr int kVocab = 131072;                    // Cascade-3's ids (src/text/tokenizer.h vocab_size)
+inline constexpr int kMaskWords = (kVocab + 31) / 32;    // 4,096: one bit per id, bit (id & 31) of word (id >> 5)
 inline constexpr int kMaxRollback = 160;                 // the most tokens the engine takes back at once
 
 // One request's place in the grammar. Not thread-safe; the engine calls it from one thread at a time.
@@ -31,7 +31,7 @@ public:
     virtual bool done() const = 0;
 };
 
-// A compiled grammar over Qwen4's vocabulary: immutable, shared.
+// A compiled grammar over Cascade-3's vocabulary: immutable, shared.
 class Program {
 public:
     virtual ~Program() = default;

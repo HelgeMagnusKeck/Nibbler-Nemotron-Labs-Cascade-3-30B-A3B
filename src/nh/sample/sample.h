@@ -76,6 +76,13 @@ struct SampleOut {
 void sample_next(const float* logits, int vocab, SampleParams* params, int* ids, int* pos, const int* prompt_end,
                  SampleOut* out, cudaStream_t s);
 
+// The same as `rows` calls (1 .. 64) for the rows of logits [rows][vocab], in one: out [rows], row t takes position
+// *pos + t and draw step + t. The ids between must be there already (drafts before *prompt_end): no row sees another's
+// choice. own: row t has params[t] and pos[t] for itself, and neither they nor step move. N1X only (its own scratch of
+// 36 MB).
+void sample_rows(const float* logits, int vocab, int rows, SampleParams* params, int* ids, int* pos, const int* prompt_end,
+                 SampleOut* out, cudaStream_t s, bool own = false);
+
 // For tests: how the last call found its candidates. g1: logits at or above the threshold bin of the first 12-bit
 // radix level (>= the candidate count); at most 1024 are ranked directly, more run the second level, g2 (= g1 when it
 // was skipped); fallback: more than 1024 remained after the second (near-ties), so the last block finished the select

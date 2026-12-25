@@ -115,6 +115,11 @@ struct RequestSpec {
     // from, since the model writes such a file back without the numbers. Like the prediction it changes drafts only.
     // Empty: none.
     std::span<const int32_t> unnumbered;
+    // The prompt's diff and JSON views (levers 85, 86; src/engine/README.md "Diff and JSON views", src/text/
+    // copy_views.h): its lines after '+', '-' and ' ' when it names a diff, its text JSON-escaped when the answer is
+    // JSON; pieces separated by -1. Copies the lookup takes only where they match longer than anything else, so a reply
+    // in the prompt's own form keeps copying from the prompt. Drafts only. Empty: none.
+    std::span<const int32_t> views;
     // A forced tool call's name (tool_choice "required" with several tools; src/chat/call_names.h, src/engine/README.md
     // "Call names"): after the opening "<tool_call>\n<function" the model's tokens must spell "=" + one of these names
     // + ">", the device only chooses among them. call_names_now: ids end with the opening; else the opening is
@@ -135,6 +140,19 @@ struct RequestSpec {
         int32_t trigger = -1;
     };
     GrammarSpec grammar;
+    // One call wanted (parallel_tool_calls false, or a named tool_choice; src/server/README.md "Tool calls"): outside
+    // the thinking the engine ends the request at the model's first </tool_call> (FinishReason::stop; the id is
+    // delivered, like an end token, and not fed), so the conversation cache holds the reply as the next turn's
+    // template writes it and that turn continues in place instead of resuming from a snapshot. Inside the thinking
+    // </tool_call> is text; an engine that does not follow the thinking (no ThinkControl) applies it only to requests
+    // whose prompt does not end inside an open <think>. False: no such stop.
+    bool one_call = false;
+    // Someone watches the tokens arrive (lever 22, src/server/README.md "Watched requests"): the server's rule is a
+    // stream without tools (a chat), or service_tier "priority"; agents (tools offered), answers that come whole
+    // (no stream) and service_tier "flex" are not. While a watched request writes, other requests' prompt reads
+    // never hold its rounds back for longer than one chunk part (Settings::agent_slice_ms acts only while no writer
+    // is watched). Scheduling only: the tokens are the same either way.
+    bool watched = true;
 };
 
 enum class FinishReason : uint8_t {
@@ -283,12 +301,20 @@ struct CacheStatus {
     // pool took from idle conversations instead of evicting one (each keeps the one its next turn resumes from)
     int64_t takeovers = 0, forks = 0, evictions_snapshots = 0, evictions_pages = 0, evictions_branched = 0;
     int64_t snapshots_thinned = 0, snapshots_dropped = 0;
+    int64_t tokens = 0;                           // tokens whose K and V lie on the GPU now (/metrics engine.context)
+    int64_t host_tokens = 0, host_tokens_max = 0; // the same in the host tier, and the most it holds
     int32_t host_conversations = 0;               // host tier (--host-cache-gib): conversations kept there now
     int64_t host_saves = 0, host_restores = 0;    // copies out and back
     // lever 47 (CacheDivergence): requests that left the conversation they continue before its ideal point, the tokens
     // that cost (CacheDivergence::lost, summed), and the newest one's positions (-1: none yet)
     int64_t divergences = 0, divergence_tokens_lost = 0;
     int32_t divergence_last_at = -1, divergence_last_ideal = -1;
+    // lever 54 (src/engine README "Read ahead"): replies read again while the engine idled, in the form a client that
+    // drops the thinking sends them back, and the tokens read; requests that resumed from one and the tokens it spared
+    // them; reads a request stopped; ones dropped unused; the time the kept ones took, and the longest chunk part one
+    // ran (the longest a request that came during a read ahead waited for it)
+    int64_t ahead_reads = 0, ahead_tokens = 0, ahead_hits = 0, ahead_used = 0, ahead_cancelled = 0, ahead_dropped = 0;
+    double ahead_ms = 0, ahead_part_max_ms = 0;
 };
 
 // A copy, cheap enough to take for every status request (about 5 KB, no allocation).
@@ -321,6 +347,12 @@ struct Settings {
                                     // warm.h: the next prompt reads ~0.2-0.45 s faster after a pause); 0: off
     int32_t adapt_spares = 4;       // Cascade-3 engine: free GPU expert blocks for the adaptive hot set (decode's
                                     // experts follow the text, src/nh/model.cpp swap_tick: +13-18 % decode); 0: off
+    bool lend = true;               // Cascade-3 engine: between prompts the prompt path's idle memory holds more routed
+                                    // experts (src/nh/model.h ModelOptions::lend; only where some are in system RAM)
+    bool copy = true;               // Cascade-3 engine: drafts copied from the text itself or the request's prediction
+                                    // (src/nh/draft.h), checked several a step; the tokens do not change (--no-copy)
+    bool prompt_4bit = false;       // Cascade-3 on the N1X: the expert layers' inputs in 4 bits while a prompt is read
+                                    // (PrefillRunner::Sizes moe4), --prompt-4bit
     int32_t prompt_chunk = 0;       // largest prompt chunk in rows; 0: the engine's default (Cascade-3: 16,384, each
                                     // chunk streaming the cold experts once; 8,192 leaves more VRAM for experts)
     int32_t kv8 = -1;               // the conversation cache as 8-bit codes (kStageKv8, gate-passed): long prompts read
@@ -340,7 +372,11 @@ struct Settings {
                                     // until this many ms have passed; 0: one chunk part (4 layers) per decode round,
                                     // the default. Larger: long prompts queued behind writers get their first token
                                     // sooner, the writers write less meanwhile
-    int32_t snap_stride = -1;       // snapshots along long reads (BatchConfig::snap_stride, 2026-12-17): a snapshot
+    double agent_slice_ms = -1;     // the automatic slice (BatchConfig::agent_slice_ms, lever 22): the same, but only
+                                    // while no writing request is watched (RequestSpec::watched), so chats never
+                                    // stutter beside a read and agents get their first token sooner; 0 off, -1: the
+                                    // server's default (off; 600 recommended for coding agents)
+    int32_t snap_stride = -1;      // snapshots along long reads (BatchConfig::snap_stride, 2026-12-17): a snapshot
                                     // every this many tokens of a read and where a prompt leaves the cached prefix, so
                                     // a new question about the same long document resumes near its end (0 off);
                                     // -1: NIBBLER_SNAP_STRIDE, else 8,192
@@ -361,19 +397,13 @@ struct Settings {
     bool tables_gpu = false;        // the gather tables (embedding, n-gram table, drafter codebooks, ~20.3 GiB) in the
                                     // GPU share instead of pinned Windows RAM (CoreOptions::tables_gpu): experimental, for 64 GB
                                     // machines, whose GPU maps too little of Windows' RAM; same tokens; off by default
+    bool kv_on_demand = false;      // the KV pool's memory mapped as conversations need it (engine::CoreOptions::
+                                    // kv_on_demand, docs/LEVERS.md 50): less GPU memory held, the same tokens; off by
+                                    // default (a program that fills the GPU later can leave the pool short)
     bool ngram_ssd = false;         // the PLE n-gram table stays on the SSD (engine::CoreOptions::ngram_ssd)
     int32_t ngram_cache_mib = 1024; // its page cache
     int32_t gdn16 = -1;             // 16-bit GDN state (engine::CoreOptions::gdn16; Ultra mode, lossy): 1 bf16, 2 f16,
                                     // 0 off, -1: NIBBLER_GDN16, else off
-    // The kernel forms of 2026-12-21 (docs/LEVERS.md 23, 26, 32): on by default and bit-identical to the forms
-    // before them; these turn them off on a machine where one misbehaves (the option wins over a variable)
-    int32_t k8_tma = -1;            // the K8 prompt tiles on TMA (CoreOptions::k8_tma): 1 on, 0 off, -1: on
-    int32_t prompt_qfuse = -1;      // the GDN scan / attention write the int8 rows themselves (CoreOptions::
-                                    // prompt_qfuse): 1 on, 0 off, -1: on unless NIBBLER_QFUSE=0
-    int32_t pick_parts = -1;        // pick's partitioned pass in deep decode windows (CoreOptions::pick_parts): 1 on,
-                                    // 0 off, -1: on
-    int32_t expert_sc5 = -1;        // the routed experts' block scales as 5-bit codes (CoreOptions::expert_sc5, docs/
-                                    // LEVERS.md 66; the same bits): 1 on, 0 off, -1: on
     // Ultra mode (src/engine/README.md "Ultra mode", docs/LEVERS.md U1, U10): lossy speed levers behind one master
     // switch, off by default (it also turns on gdn16 above). The tuning below acts only with ultra on (-1: Ultra's defaults, 0: that lever off).
     bool ultra = false;             // --ultra / settings.json "ultra"
@@ -385,6 +415,13 @@ struct Settings {
     // earlier requests read new and wrote, as lookup drafts for later ones (the same tokens; a timing side channel
     // between users, so off by default; requests with a cache_salt stay out); 0 off
     int32_t copy_corpus_mib = 0;    // --copy-corpus N / settings.json "copyCorpusMib"
+    // The disk store (src/engine/README.md "Disk store", docs/LEVERS.md 70): a folder where a clean stop writes the
+    // cached conversations and a later start reads them back through the host tier (which it turns on with
+    // kDiskHostTierGib when host_cache_gib is 0); empty: off, the default (it stores what users wrote). The same
+    // tokens. --kv-disk-dir / settings.json "kvDiskDir"; kv_disk_gib: the most the folder holds (--kv-disk-gib)
+    std::string kv_disk_dir;
+    double kv_disk_gib = 8;
+    std::string version;            // the server's version (part of the disk store's fingerprint)
 };
 
 // The model view (GET /api/routes, src/server/README.md "Model view"): per token a decode round ran through the model,
@@ -430,11 +467,11 @@ public:
     // M4 addition: true if submit() honours RequestSpec::think. The default keeps every engine working: the server
     // then ends the thinking itself with a second pass, which the conversation cache (A17) makes cheap.
     virtual bool think_control() const { return false; }
-    // Cascade fork: true if submit() honours RequestSpec::grammar (structured output). The default keeps the FakeEngine
-    // as upstream has it; the Cascade-3 engine returns false (src/grammar is written for Qwen4's vocabulary and the
-    // engine applies no masks), and the server then refuses an answer format and ignores "strict" on tools, as
-    // before lever 45.
-    virtual bool grammar() const { return true; }
+    // Cascade fork, for the status routes: the memory the engine holds, by part, as one JSON object with the names of
+    // --plan's "need" (GET /props nibbler.memory), and the options in effect by their names without the dashes
+    // (nibbler.options). Empty: the route leaves them out. Any thread.
+    virtual std::string memory() const { return {}; }
+    virtual std::string options() const { return {}; }
     // Model view addition: the route records after `since` (since = 0: the newest kRouteFresh), oldest first, at most
     // out.size(); any thread, never blocks the launch thread. A read also tells the engine someone is watching: an
     // engine may record routes only while it was read in the last 2 s. The default: an engine without routes.

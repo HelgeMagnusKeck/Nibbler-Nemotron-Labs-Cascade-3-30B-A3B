@@ -5,6 +5,8 @@
 #include "src/nh/kernels.h"
 
 #include "src/nh/kv8.cuh"
+#include "src/nh/machine.h"
+#include "src/nh/pdl.cuh"
 
 #include <cuda_fp16.h>
 
@@ -326,6 +328,8 @@ constexpr int kPart = kHeadDim + 2;
 
 __global__ void kv_append_kernel(const float* __restrict__ qkv, uint16_t* __restrict__ kc, uint16_t* __restrict__ vc,
                                  const int* __restrict__ pos) {
+    pdl_trigger();
+    pdl_wait();
     const int p = *pos + blockIdx.x, i = threadIdx.x;   // block per row, 256 threads: 2 heads x 128
     const size_t at = static_cast<size_t>(p) * kKVDim + i;
     qkv += static_cast<size_t>(blockIdx.x) * kQKV;
@@ -336,6 +340,8 @@ __global__ void kv_append_kernel(const float* __restrict__ qkv, uint16_t* __rest
 // kv8: a block per row, a warp per group of 64 values (warps 0..3: K of head 0 dims 0..63, 64..127, head 1 ...; 4..7 V)
 __global__ void kv8_append_kernel(const float* __restrict__ qkv, uint8_t* __restrict__ k8, uint8_t* __restrict__ v8,
                                   uint16_t* __restrict__ ks, uint16_t* __restrict__ vs, const int* __restrict__ pos) {
+    pdl_trigger();
+    pdl_wait();
     const int p = *pos + blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31, isv = w >> 2, g = w & 3;
     const float2 x = *reinterpret_cast<const float2*>(qkv + static_cast<size_t>(blockIdx.x) * kQKV + kQDim + isv * kKVDim +
                                                       g * 64 + 2 * lane);
@@ -391,9 +397,11 @@ __global__ void __launch_bounds__(kMmaWarps * 32, 2) attn_mma_kernel(const float
                                                                     const uint32_t* __restrict__ vs,
                                                                     const int* __restrict__ pos, int max_splits,
                                                                     float* __restrict__ part) {
+    pdl_trigger();
     const int kvh = blockIdx.x % kKVHeads, row = blockIdx.x / kKVHeads, split = blockIdx.y;
     const int len = *pos + row + 1, p0 = split * kMmaSplit;
     if (p0 >= len) return;
+    pdl_wait();   // split 0 always gets here
     __shared__ float so[kMmaWarps - 1][kGqa][kHeadDim];
     __shared__ float sm[kMmaWarps][kGqa], sl[kMmaWarps][kGqa];
     __shared__ uint4 sqlo[8][32];   // Q - fp16(Q) as A fragments per k-step and lane (the same for the 4 warps)
@@ -644,6 +652,8 @@ __global__ void __launch_bounds__(kHeadDim) attn_mma_combine_kernel(const float*
                                                                    const int* __restrict__ pos, int max_splits,
                                                                    float* __restrict__ out) {
     extern __shared__ float sf[];   // [ns] the ranges' weights
+    pdl_trigger();
+    pdl_wait();
     __shared__ float red[2][kHeadDim / 32];
     const int h = blockIdx.x, row = blockIdx.y, kvh = h / kGqa, hl = h % kGqa, dd = threadIdx.x;
     const int lane = dd & 31, wid = dd >> 5;
@@ -737,8 +747,9 @@ __device__ void select_rest(int e, const float* sig, const int* chosen, const in
                             const float* xn, int layer, const MoeSel& sel, MoeJob* job) {
     // the int8 form of xn for the cores: 168 blocks of 16, each written as one 16-byte store per array. Byte-wise
     // stores into mapped memory were one PCIe write each: 97 us per layer (profile, 2026-12-22).
-    // No job (null): the GPU holds every expert, nothing is handed over.
-    for (int b = e; job && b < kHidden / 16; b += blockDim.x) {
+    // No job (null, only where there is no core pool): the GPU holds every expert, nothing is handed over.
+    const bool hand = kHasCorePool || job;
+    for (int b = e; hand && b < kHidden / 16; b += blockDim.x) {
         float v[16];
         const float4* src = reinterpret_cast<const float4*>(xn + 16 * b);
 #pragma unroll
@@ -772,7 +783,7 @@ __device__ void select_rest(int e, const float* sig, const int* chosen, const in
             const float w = sig[ex] * norm;
             const int slot = gpu_slot[ex];
             if (slot >= 0) { sel.gpu_list[ng] = slot; sel.gpu_w[ng] = w; ++ng; }
-            else if (job) { job->ids[0][nc] = ex; job->w[0][nc] = w; ++nc; }
+            else if (hand) { job->ids[0][nc] = ex; job->w[0][nc] = w; ++nc; }
         }
         *sel.gpu_n = ng;
         if (sel.gpu_n_hist) ++sel.gpu_n_hist[ng];
@@ -784,13 +795,13 @@ __device__ void select_rest(int e, const float* sig, const int* chosen, const in
             uint8_t* t = sel.route_trace + (static_cast<size_t>(*sel.pos % sel.trace_cap) * kMoeLayers + layer) * kTopK;
             for (int k = 0; k < kTopK; ++k) t[k] = static_cast<uint8_t>(chosen[k]);
         }
-        if (job) {
+        if (hand) {
             job->n[0] = nc;
             job->layer = static_cast<uint32_t>(layer);
             job->rows = 1;
         }
     }
-    if (!job) return;
+    if (!hand) return;
     __threadfence_system();
     __syncthreads();
     if (e == 0) {
@@ -829,7 +840,7 @@ __global__ void moe_combine_kernel(float* __restrict__ x, const float* __restric
                                    const float* __restrict__ gpu_w, const int* __restrict__ gpu_n, const MoeDone* done) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= kHidden) return;
-    float v = shared[i] + (done ? __ldcv(&done->y[0][i]) : 0.0f);
+    float v = shared[i] + (kHasCorePool || done ? __ldcv(&done->y[0][i]) : 0.0f);
     const int n = *gpu_n;
     for (int s = 0; s < n; ++s) v += gpu_w[s] * yexp[static_cast<size_t>(s) * kHidden + i];
     x[i] += v;
@@ -874,7 +885,7 @@ __global__ void moe_combine_rows_kernel(float* __restrict__ x, const float* __re
                                         const int* __restrict__ count, const MoeDone* done, int rows) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
     if (i >= kHidden) return;
-    float v = shared[static_cast<size_t>(r) * kHidden + i] + (done ? __ldcv(&done->y[r][i]) : 0.0f);
+    float v = shared[static_cast<size_t>(r) * kHidden + i] + (kHasCorePool || done ? __ldcv(&done->y[r][i]) : 0.0f);
     const int n = *count;
     for (int u = 0; u < n; ++u) {
         const float wu = w[u * kMaxRows + r];
@@ -1001,11 +1012,18 @@ void mamba_step(const MambaW& w, const float* zxbcdt, float* conv_state, float* 
 int attn_max_splits(int max_ctx) { return (max_ctx + kMmaSplit - 1) / kMmaSplit; }
 
 void attn_step(const float* qkv, const KvLayer& kv, const int* pos, int max_ctx, float* part, float* out,
-               cudaStream_t s, int rows) {
+               cudaStream_t s, int rows, bool pdl) {
     const int ms = attn_max_splits(max_ctx);
     // All rows in one launch, the row beside the KV head in x: the rows' blocks of one key range run together and
     // read its K and V from DRAM about once (the others hit L2), where a launch per row read the cache rows times.
     const dim3 grid(kKVHeads * rows, ms);
+    if (pdl && kv.k8) {
+        launch_pdl(kv8_append_kernel, dim3(rows), 256, 0, s, qkv, kv.k8, kv.v8, kv.ks, kv.vs, pos);
+        launch_pdl(attn_mma_kernel<true>, grid, kMmaWarps * 32, 0, s, qkv, nullptr, nullptr, kv.k8, kv.v8,
+                   reinterpret_cast<const uint32_t*>(kv.ks), reinterpret_cast<const uint32_t*>(kv.vs), pos, ms, part);
+        launch_pdl(attn_mma_combine_kernel, dim3(kQHeads, rows), kHeadDim, ms * sizeof(float), s, part, pos, ms, out);
+        return;
+    }
     if (kv.k8) {
         kv8_append_kernel<<<rows, 256, 0, s>>>(qkv, kv.k8, kv.v8, kv.ks, kv.vs, pos);
         attn_mma_kernel<true><<<grid, kMmaWarps * 32, 0, s>>>(qkv, nullptr, nullptr, kv.k8, kv.v8,

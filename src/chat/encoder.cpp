@@ -462,8 +462,8 @@ CacheStats Encoder::cache_stats() const { return impl_->cache.stats(); }
 void Encoder::clear_cache() { impl_->cache.clear(); }
 
 std::string Encoder::forced_opening(std::string_view name) {
-    if (name.empty()) return "<tool_call>\n<function";   // the model goes on with "=name>" (chat.h)
-    std::string s = "<tool_call>\n<function=";
+    if (name.empty()) return "\n<tool_call>\n<function";   // the model goes on with "=name>" (chat.h)
+    std::string s = "\n<tool_call>\n<function=";
     s += name;
     s += ">\n";
     return s;

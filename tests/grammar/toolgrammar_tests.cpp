@@ -3,7 +3,7 @@
 // tool and give exactly the arguments the text meant, valid by the strict tools' schemas; hand-made values full of
 // '<' and almost-tags, free and constrained (pattern, lengths), taken exactly when they hold no tag; whole answers of
 // min..max calls; strict-mode errors.
-// Usage: toolgrammar_tests [model folder with tiktoken.model] (default: NIBBLER_MODEL_DIR / NIBBLER_MODELS).
+// Usage: toolgrammar_tests [model folder with tokenizer.json] (default: NIBBLER_MODEL_DIR / NIBBLER_MODELS).
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -27,7 +27,7 @@ using namespace fp4;
 using grammar::oracle::Grammar;
 using grammar::oracle::kToken;
 
-constexpr int32_t kOpen = 248058, kClose = 248059, kEnd = 248046;
+constexpr int32_t kOpen = 14, kClose = 15, kEnd = 11;
 constexpr int kCalls = 5000, kHostile = 8000, kAnswers = 600;   // samples per part
 
 int g_checks = 0, g_failed = 0;

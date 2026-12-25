@@ -34,7 +34,8 @@ struct VisionConfig {
     int64_t image_min_pixels = 65'536;      // the checkpoint's preprocessor_config.json (64 rows)
     int64_t cache_mib = 512;                // --image-cache-mib: the embedding cache, 4 KiB per row
     // --no-image-fetch turns it off: http(s) URLs in image and video parts are refused, and tool results that carry
-    // a picture read as text stay as sent. On: both are fetched within `fetch`'s limits (the tests shorten them).
+    // a picture read as text stay as sent. On: both are fetched within `fetch`'s limits (the tests shorten them),
+    // from public addresses only unless fetch.allow_private (--image-fetch-private).
     bool image_fetch = true;
     FetchLimits fetch;
 };

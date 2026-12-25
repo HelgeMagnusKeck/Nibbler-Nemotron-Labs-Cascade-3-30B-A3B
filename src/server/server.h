@@ -30,12 +30,19 @@ struct ServerConfig {
     // llmtop reads /metrics only when build_info starts with "basalt" (S14 question 3).
     std::string build_info = std::string("basalt-compatible nibbler ") + kVersion;
     std::string model_path;                          // shown in /props
+    std::string checkpoint;                          // the checkpoint folder's own name, never its path: /v1/status
+                                                     // "checkpoint" (null when empty), what --alias would hide
     uint32_t keepalive_ms = 10'000;                  // ": keep-alive" after this much silence in a stream
     uint32_t max_connections = 128;
     // The answer room of a thinking request (S14 2.8): -1 Basalt's auto rule (max(512, cap/4), at most cap/2, for a
     // cap of 32 or more), 0 off, N that many tokens kept for the answer.
     int32_t answer_room = -1;
     int32_t thinking_loop_tokens = 256;              // one token this often in a row inside the thinking ends it; 0 off
+    // A call to a tool the request does not offer: false (the default) a tool call like the others, true the text the
+    // model wrote ("<tool_call>\n<function=NAME>...</tool_call>"; --unknown-calls-as-text, the Mistral fork's option of
+    // the same name). A request without tools (or with tool_choice none) and a name that is no function name get the
+    // text either way (README "Tool calls").
+    bool unknown_calls_as_text = false;
     // Without an API key (S14 2.2): Host names allowed besides IPs, localhost, *.localhost and the server's own names
     // ("*" any; ".example.com" it and below), and web origins allowed to POST ("*" any page).
     std::vector<std::string> allowed_hosts;
@@ -45,6 +52,13 @@ struct ServerConfig {
     // GET /health's "memory" (nibbler with the engine: gpu::held): a --plan beside this server on Linux counts it
     // as free (gpu.h server_on_port). Empty: no "memory" (the FakeEngine).
     std::function<gpu::Held()> held_memory;
+    // Tests only (tests/server), called on a request's connection thread: answer_sent right after its answer, or its
+    // stream's end, went out (/v1/status); ids_taken after each batch of the engine's ids was handled (a hook that
+    // throws stands for any exception while the engine still runs the request); preparing as soon as the request
+    // counts as being prepared (a test holds it there to see it in /v1/status). Empty: nothing.
+    std::function<void()> answer_sent;
+    std::function<void()> ids_taken;
+    std::function<void()> preparing;
 };
 
 class ApiServer {

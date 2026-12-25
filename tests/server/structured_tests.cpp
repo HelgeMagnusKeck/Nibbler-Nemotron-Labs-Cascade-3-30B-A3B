@@ -20,11 +20,11 @@ namespace fp4::server::test {
 
 namespace {
 
-constexpr int32_t kImEnd = 248046;
-constexpr int32_t kEndOfText = 248044;
-constexpr int32_t kThinkEnd = 248069;
-constexpr int32_t kToolCall = 248058;
-constexpr int32_t kToolCallEnd = 248059;
+constexpr int32_t kImEnd = 11;
+constexpr int32_t kEndOfText = 2;
+constexpr int32_t kThinkEnd = 13;
+constexpr int32_t kToolCall = 14;
+constexpr int32_t kToolCallEnd = 15;
 using Start = RequestSpec::GrammarSpec::Start;
 
 // ---- toy grammars (the real ones come from src/grammar) -----------------------------------------------------------
@@ -142,7 +142,7 @@ private:
 // src/grammar's three parts answer: the engine compiles, the writers write.
 void test_built(const chat::TokenIndex& vocab) {
     std::string err, text;
-    expect(grammar::compile_gbnf("root ::= \"a\" <[248046]>\n", vocab, err) != nullptr, "grammar engine: %s", err.c_str());
+    expect(grammar::compile_gbnf("root ::= \"a\" <[11]>\n", vocab, err) != nullptr, "grammar engine: %s", err.c_str());
     err.clear();
     expect(grammar::response_format_gbnf(nullptr, {}, kImEnd, text, err), "schema compiler: %s", err.c_str());
     const grammar::ToolSpec one[1] = {{"f", nullptr, true}};
@@ -333,7 +333,7 @@ void test_plans() {
          -1, 2, 1, -1},
         {"required, not parallel, thinking", plan_grammar(text, mixed, C::required, {}, false, true), GrammarShape::calls,
          Start::after_think, -1, 2, 1, 1},
-        {"named strict tool", plan_grammar(text, mixed, C::named, "run", true, false), GrammarShape::calls, Start::now, -1, 1, 1, -1},
+        {"named strict tool (one call)", plan_grammar(text, mixed, C::named, "run", true, false), GrammarShape::calls, Start::now, -1, 1, 1, 1},
         {"named plain tool (another strict)", plan_grammar(text, mixed, C::named, "read_file", true, false), GrammarShape::none,
          Start::now, -1, 0, 0, -1},
         {"required, plain tools: today's opening", plan_grammar(json, plain, C::required, {}, true, false), GrammarShape::none,
@@ -369,12 +369,12 @@ void test_plans() {
     };
     const std::vector<Text> texts = {
         {"format with tools", plan_grammar(schema, mixed, C::automatic, {}, true, false),
-         "root ::= root-ws ( answer root-ws | root-call ( root-ws root-call )* ) <[248046]>\nroot-call ::= <[248058]> call\n"
+         "root ::= root-ws ( answer root-ws | root-call ( root-ws root-call )* ) <[11]>\nroot-call ::= <[14]> call\n"
          "root-ws ::= [ \\t\\n]{0,16}\n"},
         {"format with tools, not parallel", plan_grammar(schema, mixed, C::automatic, {}, false, false),
-         "root ::= root-ws ( answer | root-call ) root-ws <[248046]>\nroot-call ::= <[248058]> call\n"},
+         "root ::= root-ws ( answer | root-call ) root-ws <[11]>\nroot-call ::= <[14]> call\n"},
         {"strict tool, auto, not parallel", plan_grammar(text, mixed, C::automatic, {}, false, false),
-         "root ::= call root-ws <[248046]>\nroot-ws ::= [ \\t\\n]{0,16}\n"},
+         "root ::= call root-ws <[11]>\nroot-ws ::= [ \\t\\n]{0,16}\n"},
         {"strict tool, auto", plan_grammar(text, mixed, C::automatic, {}, true, false), nullptr},
     };
     for (const Text& t : texts) {
@@ -420,7 +420,7 @@ void test_cache(const chat::TokenIndex& vocab) {
     ProgramCache g;
     std::string err;
     ProgramCache::Got got;
-    const std::string text = "root ::= \"a\" <[248046]>\n";
+    const std::string text = "root ::= \"a\" <[11]>\n";
     auto p1 = g.get(text, vocab, err, &got);
     auto p2 = g.get(text, vocab, err, &got);
     expect(p1 && p2 == p1 && got.hit && g.stats().hits == 1 && g.stats().misses == 1, "cache get: compiled once, then a hit");
@@ -439,7 +439,7 @@ void test_cache_single_flight(const chat::TokenIndex& vocab) {
     constexpr int kThreads = 8;
     std::string text = "root ::= (";   // a few thousand nodes: a compile of some milliseconds, which the others meet
     for (int i = 0; i < 1500; ++i) text += (i ? " | \"w" : " \"w") + std::to_string(i * 7919 % 100003) + "\"";
-    text += " ) [a-z ]{0,300} <[248046]>\n";
+    text += " ) [a-z ]{0,300} <[11]>\n";
     const auto run = [&](ProgramCache& c, const std::string& t, std::vector<std::shared_ptr<const grammar::Program>>& progs,
                          std::vector<std::string>& errs, std::vector<ProgramCache::Got>& gots) {
         progs.assign(kThreads, nullptr);
@@ -689,10 +689,10 @@ void test_fake_grammar(const text::Tokenizer& tok) {
         std::vector<int32_t> body;
         tok.encode_with_special("\n<function=read_file>\n<parameter=path>\nother.txt\n</parameter>\n</function>\n</tool_call>", body);
         const Ran r = run(fe, tools, 80, std::make_shared<SeqProgram>(body, false), Start::on_trigger, kToolCall);
-        const auto open = std::find(r.ids.begin(), r.ids.end(), kToolCall);
+        const auto open = std::find(r.ids.begin(), r.ids.end(), kToolCall);   // after "\n", as this model writes a call
         const bool held = open != r.ids.end() && static_cast<size_t>(r.ids.end() - open - 1) >= body.size() &&
                           std::equal(body.begin(), body.end(), open + 1);
-        expect(r.ok && r.ids.front() == kToolCall && held && r.seen.grammar_start == 2 && r.seen.grammar_trigger == kToolCall &&
+        expect(r.ok && open == r.ids.begin() + 1 && held && r.seen.grammar_start == 2 && r.seen.grammar_trigger == kToolCall &&
                    r.seen.grammar_done,
                "fake grammar on_trigger: \"%s\"", ids_text(tok, r.ids).c_str());
         // no trigger written: the grammar never starts
@@ -883,10 +883,11 @@ void test_end_to_end(const text::Tokenizer& tok) {
                        seen.back().grammar_done,
                    "%s: json_schema after the budget's wrap-up: %s %s, %zu passes, last start %d", m, x.why.c_str(), why.c_str(), passes,
                    seen.back().grammar_start);
-            // an answer the grammar refuses, cut by the cap: cut JSON, finish_reason length
+            // an answer the grammar refuses, cut by the cap: cut JSON, finish_reason length. The fake then writes the
+            // smallest id allowed, which in this vocabulary is a tab as long as the grammar takes blanks before "{"
             x = post_reply(rig, "/v1/chat/completions", chat_body("weather fake:nocall fake:say=hello there", R"("reasoning_effort": "off", "max_tokens": 30, )" + rf), 0, false);
             s = last();
-            expect(x.ok && x.stop == "length" && x.content.starts_with("{") && s.grammar_refused >= 1,
+            expect(x.ok && x.stop == "length" && x.content.find('{') == x.content.find_first_not_of('\t') && x.content.find('{') != std::string::npos && s.grammar_refused >= 1,
                    "%s: a refused answer cut by the cap: %s stop %s \"%s\"", m, x.why.c_str(), x.stop.c_str(), x.content.substr(0, 60).c_str());
             // Responses and Messages, plain and streamed
             for (int stream = 0; stream < 2; ++stream) {
@@ -941,11 +942,14 @@ void test_end_to_end(const text::Tokenizer& tok) {
                        "%s: strict tool, auto, thinking %d: %s calls %zu stop %s start %d", m, think, x.why.c_str(), x.calls.size(),
                        x.stop.c_str(), s.grammar_start);
             }
-            {   // not parallel: the call's grammar ends the reply
+            {   // not parallel: the engine ends the reply at the call's </tool_call> (RequestSpec::one_call), before the
+                // call's grammar, which goes on to <|im_end|>, is done
                 const Reply x = post_reply(rig, "/v1/chat/completions",
                                            chat_body("read it", strict_tools + R"(, "reasoning_effort": "off", "parallel_tool_calls": false)"), 0, false);
-                expect(x.ok && x.calls.size() == 1 && x.stop == "tool_calls" && last().grammar_done,
-                       "%s: strict tool, auto, not parallel: %s calls %zu stop %s", m, x.why.c_str(), x.calls.size(), x.stop.c_str());
+                const FakeEngine::Seen s = last();
+                expect(x.ok && x.calls.size() == 1 && x.stop == "tool_calls" && s.one_call && s.grammar_refused == 0,
+                       "%s: strict tool, auto, not parallel: %s calls %zu stop %s one_call %d", m, x.why.c_str(), x.calls.size(),
+                       x.stop.c_str(), s.one_call);
             }
             // required and named: the grammar starts with <tool_call> itself, no forced opening, no name mask
             for (int stream = 0; stream < 2; ++stream) {
@@ -957,8 +961,11 @@ void test_end_to_end(const text::Tokenizer& tok) {
                                                      (par ? R"(, "parallel_tool_calls": false)" : "") + (stream ? R"(, "stream": true)" : "")),
                             0, stream != 0);
                         const FakeEngine::Seen s = last();
+                        // one call wanted (named, or not parallel): the engine's stop at </tool_call> ends it before the
+                        // grammar's <|im_end|>
+                        const bool one = par || choice[0] == '{';
                         expect(x.ok && x.calls.size() == 1 && x.calls[0].name == "read_file" && x.stop == "tool_calls" && s.grammar &&
-                                   s.grammar_start == 0 && s.call_names == 0 && s.grammar_done,
+                                   s.grammar_start == 0 && s.call_names == 0 && s.one_call == one && (one || s.grammar_done),
                                "%s: strict tool_choice %s%s%s: %s calls %zu stop %s start %d names %zu", m, choice,
                                par ? ", not parallel" : "", stream ? ", streamed" : "", x.why.c_str(), x.calls.size(), x.stop.c_str(),
                                s.grammar_start, s.call_names);

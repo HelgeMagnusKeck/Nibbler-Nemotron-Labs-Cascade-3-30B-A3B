@@ -1,6 +1,7 @@
 // golden.cpp - the captured Basalt requests (tests/golden/basalt/agent and chat) sent to our server, whose FakeEngine
-// replays the token ids (and log-probabilities) Basalt's model wrote for the same prompt. So the prompt ids, the
-// parsing of the reply, and the shape of the answer and of the stream are all compared with Basalt's own answers.
+// replays the text the captured model wrote, in this model's ids (check.h Golden). So the parsing of the reply, the
+// log-probability lists, and the shape of the answer and of the stream are compared with Basalt's own answers, and the
+// token counts with the ids sent and scripted.
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -108,30 +109,37 @@ std::vector<std::string> merged(const std::vector<std::string>& kinds) {
 
 bool close_lp(double a, double b) { return std::fabs(a - b) <= 2e-6 * std::max(1.0, std::fabs(b)); }
 
-// One logprob entry against Basalt's: token text and bytes exact, numbers to the float precision of the replay.
-bool same_entry(const json::Value& a, const json::Value& b, bool with_top) {
-    if (a["token"].as_string() != b["token"].as_string()) return false;
-    if (dump(a["bytes"]) != dump(b["bytes"])) return false;
-    if (!close_lp(a["logprob"].as_double(), b["logprob"].as_double())) return false;
-    if (!with_top) return true;
-    const auto& ta = a["top_logprobs"];
-    const auto& tb = b["top_logprobs"];
-    if (ta.size() != tb.size()) return false;
-    for (size_t i = 0; i < ta.size(); ++i)
-        if (!same_entry(ta[i], tb[i], false)) return false;
-    return true;
+// The bytes of a list of logprob entries, in order.
+std::string entry_bytes(const std::vector<std::string>& list) {
+    std::string s;
+    for (const std::string& e : list) {
+        J j(e);
+        for (const json::Value& b : j["bytes"].items()) s += static_cast<char>(b.as_int64());
+    }
+    return s;
 }
 
-void compare_lp_lists(const std::string& name, const char* what, const std::vector<std::string>& ours,
-                      const std::vector<std::string>& theirs) {
-    if (!expect(ours.size() == theirs.size(), "%s: %s logprob entries %zu, Basalt %zu", name.c_str(), what,
-                ours.size(), theirs.size()))
+// One list against Basalt's: together the entries spell the same bytes (the tokens differ, the vocabularies do). Each
+// is a token of the scripted reply, from `at` on, with the log-probabilities the script gave it.
+void compare_lp_lists(const Golden& g, const text::Tokenizer& tok, const char* what, const std::vector<std::string>& ours,
+                      const std::vector<std::string>& theirs, size_t& at) {
+    const std::string a = entry_bytes(ours), b = entry_bytes(theirs);
+    if (!expect(a == b, "%s: %s logprob entries spell '%s', Basalt's '%s'", g.name.c_str(), what, a.substr(0, 80).c_str(),
+                b.substr(0, 80).c_str()))
         return;
     for (size_t i = 0; i < ours.size(); ++i) {
-        J a(ours[i]), b(theirs[i]);
-        if (!expect(a.ok && b.ok && same_entry(a.root(), b.root(), true), "%s: %s logprob entry %zu: %s vs Basalt %s",
-                    name.c_str(), what, i, ours[i].substr(0, 120).c_str(), theirs[i].substr(0, 120).c_str()))
+        J e(ours[i]);
+        const std::string bytes = entry_bytes({ours[i]});
+        while (at < g.reply.size() && tok.token_bytes(g.reply[at]) != bytes) ++at;
+        if (!expect(at < g.reply.size(), "%s: %s logprob entry %zu is no token of the reply: %s", g.name.c_str(), what, i,
+                    ours[i].substr(0, 120).c_str()))
             return;
+        const TokenInfo& t = g.info[at++];
+        bool same = close_lp(e["logprob"].as_double(), t.logprob) && e["top_logprobs"].size() <= static_cast<size_t>(t.n_top);
+        for (size_t k = 0; same && k < e["top_logprobs"].size(); ++k)
+            same = close_lp(e["top_logprobs"][k]["logprob"].as_double(), t.top_logprobs[k]) &&
+                   entry_bytes({dump(e["top_logprobs"][k])}) == tok.token_bytes(t.top_ids[k]);
+        if (!expect(same, "%s: %s logprob entry %zu: %s", g.name.c_str(), what, i, ours[i].substr(0, 160).c_str())) return;
     }
 }
 
@@ -208,20 +216,65 @@ void check_monitor(Rig& rig, const std::string& name, const json::Value& request
 
 }  // namespace
 
+std::vector<std::unique_ptr<Golden>> load_goldens(const text::Tokenizer& tok, const std::string& repo, FakeEngine& engine) {
+    std::vector<std::unique_ptr<Golden>> all;
+    const chat::Encoder encoder(tok);
+    for (const char* dir : {"agent", "chat"}) {
+        std::vector<std::filesystem::path> files;
+        for (const auto& e : std::filesystem::directory_iterator(std::filesystem::path(repo) / "tests/golden/basalt" / dir))
+            if (e.path().extension() == ".json") files.push_back(e.path());
+        std::sort(files.begin(), files.end());
+        for (const auto& f : files) {
+            auto g = std::make_unique<Golden>();
+            g->name = std::string(dir) + "/" + f.stem().string();
+            chat::Prompt prompt;
+            std::string err;
+            if (!expect(g->doc.load(f.string()), "golden: cannot read %s", f.string().c_str()) ||
+                !expect(encoder.encode(g->doc["request"]["body"], prompt, &err), "%s: %s", g->name.c_str(), err.c_str()))
+                return {};
+            g->prompt.assign(prompt.ids.begin(), prompt.ids.end());
+            json::dump(g->doc["request"]["body"], g->body);   // Python's json.dumps(body), as the capture sent it
+            const json::Value& out = g->doc["output"];
+            if (g->scripted = out["token_ids"].size() > 0; g->scripted) {
+                tok.encode_with_special(out["text"].as_string(), g->reply);
+                const size_t n = out["logprobs"].size();
+                for (size_t i = 0; i < g->reply.size(); ++i) {
+                    TokenInfo ti;
+                    ti.logprob = static_cast<float>(out["logprobs"][i % n].as_double());
+                    const json::Value& lps = out["top_logprobs"][i % n];
+                    ti.n_top = static_cast<int32_t>(std::min<size_t>(lps.size(), kMaxTopLogprobs));
+                    for (int t = 0; t < ti.n_top; ++t) {
+                        const auto k = static_cast<size_t>(t);
+                        ti.top_ids[k] = t == 0 ? g->reply[i] : 1000 + (g->reply[i] + 7919 * t) % (tok.vocab_size() - 1000);
+                        ti.top_logprobs[k] = static_cast<float>(lps[k].as_double());
+                    }
+                    g->info.push_back(ti);
+                }
+                if (out["finish_reason"].as_string() == "length") {
+                    const std::string cap = "\"max_tokens\": ";
+                    const size_t at = g->body.find(cap);
+                    if (!expect(at != std::string::npos, "%s: no max_tokens", g->name.c_str())) return {};
+                    const size_t end = g->body.find_first_not_of("0123456789", at + cap.size());
+                    g->body.replace(at + cap.size(), end - at - cap.size(), std::to_string(g->reply.size()));
+                }
+                engine.script(g->prompt, g->reply, g->info);
+            }
+            all.push_back(std::move(g));
+        }
+    }
+    for (auto& g : all) {   // a capture without its ids repeats another's request: that one's reply
+        if (g->scripted) continue;
+        for (const auto& o : all)
+            if (o->scripted && o->prompt == g->prompt) g->reply = o->reply, g->info = o->info;
+        expect(!g->reply.empty(), "%s: no capture recorded what the model wrote", g->name.c_str());
+    }
+    if (!expect(all.size() == 27, "golden: %zu request files, 27 expected", all.size())) return {};
+    return all;
+}
+
 void test_golden(const text::Tokenizer& tok, const std::string& repo) {
     const double t0 = now_ms();
     const long long fails0 = g_tally.fails, checks0 = g_tally.checks;
-    std::vector<std::string> files;
-    for (const char* dir : {"agent", "chat"}) {
-        const std::filesystem::path p = std::filesystem::path(repo) / "tests/golden/basalt" / dir;
-        std::vector<std::string> v;
-        for (const auto& e : std::filesystem::directory_iterator(p))
-            if (e.path().extension() == ".json") v.push_back(e.path().string());
-        std::sort(v.begin(), v.end());
-        files.insert(files.end(), v.begin(), v.end());
-    }
-    if (!expect(files.size() == 27, "golden: %zu request files, 27 expected", files.size())) return;
-
     FakeOptions fo;
     fo.decode_tok_s = 100000;
     fo.prompt_tok_s = 1e7;
@@ -229,49 +282,38 @@ void test_golden(const text::Tokenizer& tok, const std::string& repo) {
     ServerConfig cfg;
     cfg.model_id = "qwen4-basalt-nvfp4";
     Rig rig(tok, fo, cfg);
-
-    std::vector<std::unique_ptr<J>> golden;
+    const std::vector<std::unique_ptr<Golden>> files = load_goldens(tok, repo, *rig.engine);
     int scripted = 0;
-    for (const std::string& f : files) {
-        auto g = std::make_unique<J>();
-        if (!expect(g->load(f), "golden: cannot read %s", f.c_str())) return;
-        const json::Value& out = (*g)["output"];
-        if (out["token_ids"].size() > 0) {
-            std::vector<int32_t> prompt, reply;
-            std::vector<TokenInfo> info;
-            for (const json::Value& v : (*g)["prompt"]["token_ids"].items()) prompt.push_back(static_cast<int32_t>(v.as_int64()));
-            for (size_t i = 0; i < out["token_ids"].size(); ++i) {
-                reply.push_back(static_cast<int32_t>(out["token_ids"][i].as_int64()));
-                TokenInfo ti;
-                ti.logprob = static_cast<float>(out["logprobs"][i].as_double());
-                const json::Value& ids = out["top_ids"][i];
-                ti.n_top = static_cast<int32_t>(std::min<size_t>(ids.size(), kMaxTopLogprobs));
-                for (int t = 0; t < ti.n_top; ++t) {
-                    ti.top_ids[static_cast<size_t>(t)] = static_cast<int32_t>(ids[static_cast<size_t>(t)].as_int64());
-                    ti.top_logprobs[static_cast<size_t>(t)] =
-                        static_cast<float>(out["top_logprobs"][i][static_cast<size_t>(t)].as_double());
-                }
-                info.push_back(ti);
-            }
-            rig.engine->script(std::move(prompt), std::move(reply), std::move(info));
-            ++scripted;
-        }
-        golden.push_back(std::move(g));
-    }
+    for (const auto& g : files) scripted += g->scripted;
+    std::vector<std::vector<int32_t>> talks;   // every conversation so far: its prompt and reply but the last id
 
     int plain = 0, streams = 0, lp_files = 0;
     for (size_t k = 0; k < files.size(); ++k) {
-        const J& g = *golden[k];
-        const std::string name = std::filesystem::path(files[k]).parent_path().filename().string() + "/" +
-                                 std::filesystem::path(files[k]).stem().string();
+        const Golden& gold = *files[k];
+        const J& g = gold.doc;
+        const std::string& name = gold.name;
         const json::Value& reqb = g["request"]["body"];
-        std::string body;
-        json::dump(reqb, body);   // Python's json.dumps(body), as the capture sent it
-        const HttpResult res = rig.post(g["request"]["path"].as_string(), body);
+        const HttpResult res = rig.post(g["request"]["path"].as_string(), gold.body);
         const bool stream = reqb["stream"].as_bool();
         if (!expect(res.status == 200, "%s: HTTP %d %s", name.c_str(), res.status, res.body.substr(0, 200).c_str())) continue;
-        const json::Value& gu = stream || !g["response"]["body"].is_object() ? g["reply"]["usage"] : g["response"]["body"]["usage"];
-        const int64_t want_cached = name.ends_with("04_off_answer") ? 374 : name.ends_with("10_high_answer") ? 395 : -1;
+        // counts: the prompt as sent, the reply with its end token, and what an earlier turn left in the cache
+        const int64_t prompt_n = static_cast<int64_t>(gold.prompt.size()), reply_n = static_cast<int64_t>(gold.reply.size());
+        const auto same_counts = [&](const json::Value& u) {
+            expect(u["prompt_tokens"].as_int64() == prompt_n && u["completion_tokens"].as_int64() == reply_n &&
+                       u["total_tokens"].as_int64() == prompt_n + reply_n,
+                   "%s: usage %s, sent %lld ids, scripted %lld", name.c_str(), dump(u).c_str(), static_cast<long long>(prompt_n),
+                   static_cast<long long>(reply_n));
+        };
+        int64_t want_cached = -1;
+        if (name.ends_with("04_off_answer") || name.ends_with("10_high_answer")) {
+            for (const auto& t : talks) {
+                const auto n = std::mismatch(t.begin(), t.end(), gold.prompt.begin(), gold.prompt.end()).first - t.begin();
+                want_cached = std::max(want_cached, static_cast<int64_t>(n));
+            }
+        }
+        talks.push_back(gold.prompt);
+        talks.back().insert(talks.back().end(), gold.reply.begin(), gold.reply.end() - 1);
+        size_t at = 0;   // the reply's id the next logprob entry belongs to
 
         if (!stream) {
             ++plain;
@@ -315,27 +357,26 @@ void test_golden(const text::Tokenizer& tok, const std::string& repo) {
             }
             expect(c["finish_reason"].as_string() == gc["finish_reason"].as_string(), "%s: finish %s, Basalt %s",
                    name.c_str(), dump(c["finish_reason"]).c_str(), dump(gc["finish_reason"]).c_str());
-            for (const char* f : {"prompt_tokens", "completion_tokens", "total_tokens"})
-                expect(b["usage"][f].as_int64() == gu[f].as_int64(), "%s: usage %s %lld, Basalt %lld", name.c_str(), f,
-                       static_cast<long long>(b["usage"][f].as_int64()), static_cast<long long>(gu[f].as_int64()));
+            same_counts(b["usage"]);
             if (want_cached >= 0)
                 expect(b["usage"]["prompt_tokens_details"]["cached_tokens"].as_int64() == want_cached,
-                       "%s: cached %lld, Basalt %lld", name.c_str(),
+                       "%s: cached %lld, an earlier turn has %lld", name.c_str(),
                        static_cast<long long>(b["usage"]["prompt_tokens_details"]["cached_tokens"].as_int64()),
                        static_cast<long long>(want_cached));
             if (gc.find("logprobs")) {
                 ++lp_files;
                 expect(keys(c["logprobs"]) == keys(gc["logprobs"]), "%s: logprobs keys %s, Basalt %s", name.c_str(),
                        join(keys(c["logprobs"])).c_str(), join(keys(gc["logprobs"])).c_str());
-                compare_lp_lists(name, "content", entries_of(c["logprobs"]["content"]), entries_of(gc["logprobs"]["content"]));
-                compare_lp_lists(name, "reasoning", entries_of(c["logprobs"]["reasoning_content"]),
-                                 entries_of(gc["logprobs"]["reasoning_content"]));
+                compare_lp_lists(gold, tok, "reasoning", entries_of(c["logprobs"]["reasoning_content"]),
+                                 entries_of(gc["logprobs"]["reasoning_content"]), at);
+                compare_lp_lists(gold, tok, "content", entries_of(c["logprobs"]["content"]),
+                                 entries_of(gc["logprobs"]["content"]), at);
                 std::vector<std::string> ours, theirs;
                 for (const json::Value& x : c["logprobs"]["tool_calls"].items())
                     for (const auto& e : entries_of(x["content"])) ours.push_back(e);
                 for (const json::Value& x : gc["logprobs"]["tool_calls"].items())
                     for (const auto& e : entries_of(x["content"])) theirs.push_back(e);
-                compare_lp_lists(name, "tool call", ours, theirs);
+                compare_lp_lists(gold, tok, "tool call", ours, theirs, at);
             }
             check_monitor(rig, name, reqb, c["message"]["content"].as_string(),
                           c["message"]["reasoning_content"].as_string(), calls, b["usage"]["prompt_tokens"].as_int64(),
@@ -373,9 +414,7 @@ void test_golden(const text::Tokenizer& tok, const std::string& repo) {
                    "%s: finish chunk usage null %d (Basalt %d), timings %s", name.c_str(), ours.finish_usage_null,
                    theirs.finish_usage_null, ours.timings.c_str());
             J ou(ours.usage), tu(theirs.usage), ot(ours.timings), tt(theirs.timings);
-            for (const char* f : {"prompt_tokens", "completion_tokens", "total_tokens"})
-                expect(ou[f].as_int64() == tu[f].as_int64(), "%s: usage %s %lld, Basalt %lld", name.c_str(), f,
-                       static_cast<long long>(ou[f].as_int64()), static_cast<long long>(tu[f].as_int64()));
+            same_counts(ou.root());
             expect(keys(ou.root()) == keys(tu.root()) && keys(ot.root()) == keys(tt.root()), "%s: usage/timings keys",
                    name.c_str());
             if (want_cached >= 0)
@@ -386,9 +425,9 @@ void test_golden(const text::Tokenizer& tok, const std::string& repo) {
                    join(merged(ours.kinds)).c_str(), join(merged(theirs.kinds)).c_str());
             if (!theirs.lp_content.empty() || !theirs.lp_reasoning.empty() || !theirs.lp_calls.empty()) {
                 ++lp_files;
-                compare_lp_lists(name, "streamed content", ours.lp_content, theirs.lp_content);
-                compare_lp_lists(name, "streamed reasoning", ours.lp_reasoning, theirs.lp_reasoning);
-                compare_lp_lists(name, "streamed tool call", ours.lp_calls, theirs.lp_calls);
+                compare_lp_lists(gold, tok, "streamed reasoning", ours.lp_reasoning, theirs.lp_reasoning, at);
+                compare_lp_lists(gold, tok, "streamed content", ours.lp_content, theirs.lp_content, at);
+                compare_lp_lists(gold, tok, "streamed tool call", ours.lp_calls, theirs.lp_calls, at);
             }
             check_monitor(rig, name, reqb, ours.content, ours.reasoning, ours.calls, ou["prompt_tokens"].as_int64(),
                           ou["completion_tokens"].as_int64());

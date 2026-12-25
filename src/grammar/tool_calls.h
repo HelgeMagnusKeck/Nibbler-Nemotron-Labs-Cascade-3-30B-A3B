@@ -1,4 +1,4 @@
-// tool_calls.h - the tool calls of a request written as GBNF rules in Qwen4's own call format (src/chat/README.md
+// tool_calls.h - the tool calls of a request written as GBNF rules in the model's own call format (src/chat/README.md
 // "Reading the reply": <tool_call>, <function=NAME>, <parameter=KEY> blocks, </tool_call>), with each strict tool's
 // arguments held to its parameter schema (json_schema.h): tool_choice "required" / named and strict tools.
 #pragma once
@@ -21,9 +21,9 @@ struct ToolSpec {
 };
 
 struct ToolIds {
-    int32_t open = 248058;    // <tool_call>
-    int32_t close = 248059;   // </tool_call>
-    int32_t end = 248046;     // <|im_end|>
+    int32_t open = 14;    // <tool_call>
+    int32_t close = 15;   // </tool_call>
+    int32_t end = 11;     // <|im_end|>
 };
 
 // Appends rules for ONE call's body: what follows <tool_call> up to and including </tool_call>, for any of `tools`.

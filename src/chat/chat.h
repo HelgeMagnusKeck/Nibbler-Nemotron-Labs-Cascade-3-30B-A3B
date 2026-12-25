@@ -117,7 +117,9 @@ public:
     bool encode(const json::Value& request, Prompt& out, std::string* error, const EncodeOptions& options = {}) const;
 
     // The text that opens a call the server forces (tool_choice required or named): the parser must be fed its
-    // tokens as if the model had written them. An empty name opens a call to any tool and ends at "<function", so the
+    // tokens as if the model had written them. It begins with the "\n" that the model writes between </think> and a
+    // call, as the template prints the turn afterwards: without it the next turn's prompt would leave the cached ids
+    // there. An empty name opens a call to any tool and ends at "<function", so the
     // model writes "=name>" itself: "=" and the name's start can be one token ("=get" in Cascade-3's vocabulary, as
     // "=read" was in Qwen4's), and with Qwen4 a prompt that ended with a lone "=" pushed the model to other tools (the
     // call guard's finding, src/server README "Call guard").

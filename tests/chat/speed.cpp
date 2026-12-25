@@ -109,7 +109,11 @@ void test_speed(const text::Tokenizer& tok, const std::string& repo) {
     });
     expect(ids == p.ids, "speed: segments tokenized alone give the prompt");
     const double t_parse = best_of(5, [&] { json::Document x; x.parse(body); });
-    const double t_cold = best_of(5, [&] { plain.encode(d.root(), p, &error); });
+    // A busy machine (a build beside the test) can slow every one of five tries; up to two more rounds before the
+    // check fails, so only a real cost fails it.
+    double t_cold = best_of(5, [&] { plain.encode(d.root(), p, &error); });
+    for (int round = 0; round < 2 && t_cold - t_tok >= 0.010; ++round)
+        t_cold = std::min(t_cold, best_of(5, [&] { plain.encode(d.root(), p, &error); }));
     Encoder cached(tok);
     cached.encode(d.root(), p, &error);
     const double t_warm = best_of(5, [&] { cached.encode(d.root(), p, &error); });
@@ -179,8 +183,14 @@ void test_speed(const text::Tokenizer& tok, const std::string& repo) {
                  {"one long line", "aaaaaaaaaaaaaaaa"}};
     for (const auto& k : kinds) {
         const std::vector<TokenId> small = hostile(k.unit, 20000), big = hostile(k.unit, 80000);
-        const double a = static_cast<double>(small.size()) / rate(small, false);
-        const double b = static_cast<double>(big.size()) / rate(big, false);
+        // Best of up to three rounds: a quadratic parser costs 4x per token at 4x the size in every round, while a
+        // busy machine only spoils some of them.
+        double a = 1e9, b = 1e9;
+        const double n_small = static_cast<double>(small.size()), n_big = static_cast<double>(big.size());
+        for (int round = 0; round < 3 && (round == 0 || b / n_big >= a / n_small * 2.5); ++round) {
+            a = std::min(a, static_cast<double>(small.size()) / rate(small, false));
+            b = std::min(b, static_cast<double>(big.size()) / rate(big, false));
+        }
         const double per_small = a / static_cast<double>(small.size()), per_big = b / static_cast<double>(big.size());
         std::printf("speed: hostile call value, %s: %zu tokens %.1f ms, %zu tokens %.1f ms\n", k.name, small.size(),
                     a * 1e3, big.size(), b * 1e3);
@@ -225,11 +235,15 @@ void test_speed(const text::Tokenizer& tok, const std::string& repo) {
                                    "</function>\n", r);
                 r.push_back(tok.special_id("</tool_call>"));
             }
-            const double t = best_of(1, [&] {
-                parser.reset(false, specs);
-                for (TokenId id : r) parser.push(id, ev);
-                parser.finish(EndReason::stop, ev);
-            });
+            const auto once = [&] {
+                return best_of(1, [&] {
+                    parser.reset(false, specs);
+                    for (TokenId id : r) parser.push(id, ev);
+                    parser.finish(EndReason::stop, ev);
+                });
+            };
+            double t = once();   // about 1 s: tried again (twice at most) only when a busy machine pushed it over
+            for (int round = 0; round < 2 && t >= 2.0; ++round) t = std::min(t, once());
             expect(parser.calls_complete() == 2000, "speed: hostile schemas: %u calls", parser.calls_complete());
             std::printf("speed: %.1f MB of hostile tool schemas, 2000 calls naming them: %.1f ms\n",
                         tools.size() / 1048576.0, t * 1e3);

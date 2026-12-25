@@ -14,6 +14,7 @@
 #include "src/sys/linux.h"
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <map>
@@ -431,6 +432,7 @@ void test_fetch(const text::Tokenizer& tok, const std::string& repo) {
     // ---- the fetcher alone: cache, failures not kept, eviction, limits
     {
         FetchLimits lim;
+        lim.allow_private = true;   // the picture server is on 127.0.0.1 (fetch_guard_tests.cpp tests the refusal)
         lim.phase_ms = 1500;
         lim.total_ms = 8000;
         lim.cache_bytes = photo.size() + png.size() / 2;   // room for the photo, not for both
@@ -505,18 +507,38 @@ void test_fetch(const text::Tokenizer& tok, const std::string& repo) {
         auto big = f.get(pics.url("/big"));
         expect(!big && big.error().message.find("more than the 20 MiB") != std::string::npos, "fetcher: 21 MiB with a length: %s",
                big ? "ok" : big.error().message.c_str());
-        auto chunked = f.get(pics.url("/big-chunked"));
+        // The size limit, not the time: 21 MiB from this machine take well under a second, but more than the 8 s total
+        // once while a Linux build filled every core (2026-12-23), so this fetcher waits up to half a minute at a time.
+        FetchLimits roomy = lim;
+        roomy.phase_ms = 30'000;
+        roomy.total_ms = 60'000;
+        UrlFetcher fr(roomy);
+        auto chunked = fr.get(pics.url("/big-chunked"));
         expect(!chunked && chunked.error().message.find("larger than the 20 MiB") != std::string::npos,
                "fetcher: 21 MiB in chunks: %s", chunked ? "ok" : chunked.error().message.c_str());
         auto ftp = f.get("ftp://127.0.0.1/a.png");
         expect(!ftp && ftp.error().message.find("only http and https") != std::string::npos, "fetcher: ftp refused");
-        // WinHTTP fires its timeouts on a coarse timer: a 1.5 s limit ends the wait after about 4 s
-        double t0 = now_ms();
-        auto slow = f.get(silent_url);
-        const double waited = now_ms() - t0;
-        expect(!slow && slow.error().message.find("did not answer in time (2 s per wait)") != std::string::npos &&
-                   waited > 1400 && waited < 5500 && silent.accepted.load() == 1,
-               "fetcher: a server that never answers: %s after %.0f ms", slow ? "ok" : slow.error().message.c_str(), waited);
+        // WinHTTP fires its timeouts on a coarse timer: a 1.5 s limit ends the process's first such wait after 1.8 to
+        // 6.0 s (where its timer stood: 3.4 s with this section alone; in full runs over the old limit of 5.5 s in
+        // seven of fourteen), and every later one after 4.0 s (25 of 25, 2026-12-23). So the best of
+        // up to three tries, each its own URL (the fetcher keeps a failure) and connection: a late first wait does not
+        // fail it, a limit that is wrong (the total's 8 s, WinHTTP's own 90 s for the answer's head) is late each time.
+        double t0 = 0;
+        std::string slow_error = "ok", each;
+        int tries = 0;
+        bool slow_ok = false;
+        while (tries < 3 && !slow_ok) {
+            t0 = now_ms();
+            auto slow = f.get(silent_url + "?try=" + std::to_string(tries));
+            const double w = now_ms() - t0;
+            ++tries;
+            slow_error = slow ? "ok" : slow.error().message;
+            each += (each.empty() ? "" : ", ") + std::to_string(static_cast<int>(w));
+            slow_ok = !slow && slow_error.find("did not answer in time (2 s per wait)") != std::string::npos && w > 1400 && w < 5500;
+        }
+        expect(slow_ok && silent.accepted.load() == tries,
+               "fetcher: a server that never answers: %s, %s ms (limit 5500 at best of up to 3), %d connections",
+               slow_error.c_str(), each.c_str(), silent.accepted.load());
         // a server that sends a byte every 300 ms: within every wait, but the total of 2.5 s ends it
         FetchLimits drip_lim = lim;
         drip_lim.total_ms = 2500;
@@ -526,8 +548,8 @@ void test_fetch(const text::Tokenizer& tok, const std::string& repo) {
         const double dripped = now_ms() - t0;
         expect(!drip && drip.error().message == "the download took longer than 3 s" && dripped > 2400 && dripped < 4500,
                "fetcher: a slow drip ends at the total limit: %s after %.0f ms", drip ? "ok" : drip.error().message.c_str(), dripped);
-        std::printf("fetch: a silent server fails after %.0f ms (wait limit 1500 ms), a drip after %.0f ms (total 2500 ms)\n",
-                    waited, dripped);
+        std::printf("fetch: a silent server fails after %s ms (wait limit 1500 ms), a drip after %.0f ms (total 2500 ms)\n",
+                    each.c_str(), dripped);
         // several connection threads at once on one URL: the same bytes for all
         UrlFetcher g(lim);
         std::vector<FetchedBytes> got(6);
@@ -543,160 +565,38 @@ void test_fetch(const text::Tokenizer& tok, const std::string& repo) {
                static_cast<unsigned long long>(g.stats().downloads));
     }
 
-    // ---- through the server: http image_url parts and tool results with pictures
-    FakeOptions fo;
-    fo.decode_tok_s = 20000;
-    fo.prompt_tok_s = 1e7;
-    auto tower = make_fake_tower(32768);
-    ServerConfig cfg;
-    cfg.vision.fetch.phase_ms = 1500;
-    cfg.vision.fetch.total_ms = 8000;
-    Rig rig(tok, fo, cfg, tower.get());
-    const auto last_seen = [](Rig& g) {
-        const std::vector<FakeEngine::Seen> all = g.engine->seen();
-        return all.empty() ? FakeEngine::Seen{} : all.back();
-    };
-    const Expected ep = expected_image(photo), eg = expected_image(png);
-    // 120 x 80 -> 7 x 10 rows; 64 x 32 -> 6 x 12 rows (both enlarged to the 65,536 minimum pixels)
-    expect(ep.pads == 70 && eg.pads == 72, "fetch: expected pads of the photo (%d) and the PNG (%d)", ep.pads, eg.pads);
+    // ---- through the server, as nibbler.exe starts it: the model reads text only, so a picture's URL is refused before
+    //      anything is fetched, and a tool result that holds a picture read as text stays as sent
     {
-        J h(rig.get("/health").body);
-        expect(h["images"].as_bool() && h["image_fetch"].as_bool(), "fetch on: /health image_fetch true");
-    }
-    // 1. an http image_url part: fetched, 70 pads, the key of the photo's bytes
-    const int p0 = pics.count("/photo.jpg");
-    HttpResult r = rig.post("/v1/chat/completions", chat_image(pics.url("/photo.jpg")));
-    FakeEngine::Seen s = last_seen(rig);
-    J j1(r.body);
-    expect(r.status == 200 && s.image_pads == 70 && s.media.size() == 1 && s.media[0].key == ep.key &&
-               j1["usage"]["prompt_tokens"].as_int64() == static_cast<int64_t>(s.prompt_tokens),
-           "server: http image_url -> 70 pads, the photo's key (HTTP %d %s)", r.status, r.body.substr(0, 200).c_str());
-    r = rig.post("/v1/chat/completions", chat_image(pics.url("/photo.jpg")));
-    FakeEngine::Seen s2 = last_seen(rig);
-    expect(r.status == 200 && s2.media.size() == 1 && s2.media[0].key == ep.key && s2.prompt_tokens == s.prompt_tokens &&
-               pics.count("/photo.jpg") == p0 + 1,
-           "server: the same URL again: no download (downloads %d), the same prompt", pics.count("/photo.jpg") - p0);
-    // Anthropic's url source takes the same way
-    r = rig.post("/v1/messages", R"({"model": "x", "max_tokens": 8, "messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "url", "url": )" +
-                                     jstr(pics.url("/pic.png")) + R"(}}, {"type": "text", "text": "What is this?"}]}]})");
-    s = last_seen(rig);
-    expect(r.status == 200 && s.image_pads == static_cast<size_t>(eg.pads) && s.media.size() == 1 && s.media[0].key == eg.key,
-           "server: messages url source fetched, the PNG's pads (HTTP %d %s)", r.status, r.body.substr(0, 200).c_str());
-    // refusals: none reaches the engine
-    {
-        const uint64_t sub0 = rig.engine->counters().submitted;
-        struct Case {
-            const char* what;
-            std::string url, text;
-        };
-        const Case cases[] = {
-            {"404", pics.url("/missing.png"), "the URL could not be fetched: the server answered HTTP 404"},
-            {"too large", pics.url("/big"), "more than the 20 MiB"},
-            {"not a picture", pics.url("/not-a-picture.png"), "could not be read"},
-            {"ftp", "ftp://127.0.0.1/a.png", "only data: URLs, http(s) URLs and base64 sources are accepted"},
-            {"silent server", silent_url, "the URL could not be fetched: the server did not answer in time"},
-        };
-        for (const Case& c : cases) {
-            const HttpResult x = rig.post("/v1/chat/completions", chat_image(c.url));
-            const std::string msg = error_message(x.body);
-            expect(x.status == 400 && msg.find(c.text) != std::string::npos && msg.starts_with("image 1 of the request"),
-                   "server refusal %s: HTTP %d %s", c.what, x.status, msg.c_str());
-        }
-        expect(rig.engine->counters().submitted == sub0, "server refusals: none reached the engine");
-    }
-
-    // 2. Cline's tool result with the photo read as text, and an HTML page in the same message
-    const std::string photo_url = pics.url("/photo.jpg"), page_url = pics.url("/page.html");
-    const std::string page_text = cline_result(page_url, "text/html; charset=utf-8", "<html><body>Hello pictures</body></html>");
-    const std::string tool_content = sdk_json({{photo_url, cline_result(photo_url, "image/jpeg", photo)}, {page_url, page_text}});
-    const std::string tool_req = chat_tool(photo_url, jstr(tool_content));
-    {
+        FakeOptions fo;
+        fo.decode_tok_s = 20000;
+        fo.prompt_tok_s = 1e7;
+        ServerConfig cfg;
+        cfg.vision.enabled = false;   // options.cpp
+        cfg.vision.fetch.allow_private = true;
+        Rig rig(tok, fo, cfg);
+        const std::string photo_url = pics.url("/photo.jpg"), page_url = pics.url("/page.html");
         const int before = pics.count("/photo.jpg");
-        r = rig.post("/v1/chat/completions", tool_req);
-        s = last_seen(rig);
-        expect(r.status == 200 && s.image_pads == 70 && s.media.size() == 1 && s.media[0].key == ep.key,
-               "tool result: the photo follows as 70 pads with its key (HTTP %d %s)", r.status, r.body.substr(0, 200).c_str());
-        r = rig.post("/v1/chat/completions", tool_req);
-        s2 = last_seen(rig);
-        expect(r.status == 200 && s2.prompt_tokens == s.prompt_tokens && s2.media.size() == 1 && s2.media[0].cell == s.media[0].cell &&
-                   pics.count("/photo.jpg") == before,
-               "tool result resent: the same prompt (%zu tokens), no download", s2.prompt_tokens);
-        J t1(rig.post("/apply-template", tool_req).body), t2(rig.post("/apply-template", tool_req).body);
-        const std::string_view text = t1["prompt"].as_string();
-        const std::string note = note_ok("image/jpeg", 1);
-        const size_t at_note = text.find(note), at_pad = text.find("<|vision_start|><|image_pad|><|vision_end|>");
-        const size_t at_page = text.find("<html><body>Hello pictures</body></html>"), at_end = text.find("<|im_end|>", at_note);
-        expect(t1.ok && t1["prompt"].as_string() == t2["prompt"].as_string() && at_note != std::string_view::npos &&
-                   at_page != std::string_view::npos && at_note < at_page && at_page < at_pad && at_pad < at_end &&
-                   text.find("\xEF\xBF\xBD") == std::string_view::npos && text.find("Size: " + std::to_string(photo.size()) + " bytes") != std::string_view::npos,
-               "tool result in the prompt: head lines, the note, the page as sent, then the picture in the tool turn; twice the same");
-        // the picture first in the plain form, the whole message one text: the same pads
-        r = rig.post("/v1/chat/completions", chat_tool(photo_url, jstr(cline_result(photo_url, "image/jpeg", photo))));
-        s = last_seen(rig);
-        expect(r.status == 200 && s.image_pads == 70 && s.media.size() == 1 && s.media[0].key == ep.key,
-               "tool result in plain text: 70 pads (HTTP %d)", r.status);
-    }
-    // a tool result over /v1/messages (a tool_result block)
-    {
-        const std::string req = R"({"model": "x", "max_tokens": 8, "messages": [{"role": "user", "content": "What is on the picture?"}, {"role": "assistant", "content": [{"type": "tool_use", "id": "tu1", "name": "fetch_web_content", "input": {"requests": [{"url": )" +
-                                jstr(pics.url("/pic.png")) + R"(}]}}]}, {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu1", "content": )" +
-                                jstr(sdk_json({{pics.url("/pic.png"), cline_result(pics.url("/pic.png"), "image/png", png)}})) +
-                                R"(}]}], "tools": [{"name": "fetch_web_content", "input_schema": {"type": "object"}}]})";
-        r = rig.post("/v1/messages", req);
-        s = last_seen(rig);
-        expect(r.status == 200 && s.image_pads == static_cast<size_t>(eg.pads) && s.media.size() == 1 && s.media[0].key == eg.key,
-               "tool_result block over /v1/messages: the PNG's pads (HTTP %d %s)", r.status, r.body.substr(0, 200).c_str());
-    }
-    // a picture that cannot be fetched: the request is answered, the note says why, no pads
-    {
-        const std::string gone = pics.url("/gone.jpg");
-        const std::string req = chat_tool(gone, jstr(sdk_json({{gone, cline_result(gone, "image/jpeg", photo)}})));
+        HttpResult r = rig.post("/v1/chat/completions", chat_image(photo_url));
+        expect(r.status == 400 && error_message(r.body).find("this model reads text only") != std::string::npos &&
+                   rig.engine->counters().submitted == 0,
+               "server: an http image_url is refused: HTTP %d %s", r.status, r.body.substr(0, 200).c_str());
+        const std::string page_text = cline_result(page_url, "text/html; charset=utf-8", "<html><body>Hello pictures</body></html>");
+        const std::string content = sdk_json({{photo_url, cline_result(photo_url, "image/jpeg", photo)}, {page_url, page_text}});
+        const std::string req = chat_tool(photo_url, jstr(content));
         r = rig.post("/v1/chat/completions", req);
-        s = last_seen(rig);
         J t(rig.post("/apply-template", req).body);
-        expect(r.status == 200 && s.image_pads == 0 && s.media.empty() &&
-                   t["prompt"].as_string().find("[image/jpeg picture, not text: the server could not fetch it: the server answered HTTP 404]") !=
-                       std::string_view::npos &&
-                   t["prompt"].as_string().find("\xEF\xBF\xBD") == std::string_view::npos,
-               "tool result 404: answered, the note in the prompt, no picture (HTTP %d)", r.status);
-        // an SVG stays text
-        const std::string svg = pics.url("/logo.svg");
-        const std::string sreq = chat_tool(svg, jstr(sdk_json({{svg, cline_result(svg, "image/svg+xml", "<svg xmlns=\"http://www.w3.org/2000/svg\"/>")}})));
-        J ts(rig.post("/apply-template", sreq).body);
-        r = rig.post("/v1/chat/completions", sreq);
-        s = last_seen(rig);
-        expect(r.status == 200 && s.image_pads == 0 && ts["prompt"].as_string().find("--- Content ---\\n<svg xmlns") != std::string_view::npos,
-               "tool result svg: left as text (HTTP %d)", r.status);
+        expect(r.status == 200 && t["prompt"].as_string().find(content) != std::string_view::npos,
+               "server: a tool result with a picture read as text goes into the prompt as sent (HTTP %d)", r.status);
+        J m(rig.get("/metrics").body);
+        const json::Value& v = m["engine"]["vision"];
+        expect(pics.count("/photo.jpg") == before && !v["image_fetch"].as_bool() && v["url_downloads"].as_int64() == 0 &&
+                   v["tool_images"].as_int64() == 0,
+               "server: nothing was downloaded: %s", dump(v).c_str());
     }
-    J mf(rig.get("/metrics").body);
-    const json::Value& v = vstats(mf);
-    expect(v["image_fetch"].as_bool() && v["tool_images"].as_int64() >= 4 && v["tool_image_failures"].as_int64() >= 1 &&
-               v["url_cache_hits"].as_int64() >= 4 && v["url_downloads"].as_int64() >= 3,
-           "/metrics vision: fetch counters %s", dump(v).c_str());
-
-    // 3. --no-image-fetch: refused as before, tool results untouched, nothing downloaded
-    {
-        ServerConfig off = cfg;
-        off.vision.image_fetch = false;
-        auto tower2 = make_fake_tower(1024);   // its own rows: two servers must not share one arena
-        Rig ro(tok, fo, off, tower2.get());
-        const int before = pics.count("/photo.jpg");
-        const HttpResult x = ro.post("/v1/chat/completions", chat_image(photo_url));
-        J h(ro.get("/health").body);
-        const HttpResult y = ro.post("/v1/chat/completions", tool_req);
-        const FakeEngine::Seen so = last_seen(ro);
-        J t(ro.post("/apply-template", tool_req).body);
-        expect(x.status == 400 && error_message(x.body).find("remote URLs (http, https) are not fetched by this server") != std::string::npos &&
-                   error_message(x.body).find("--no-image-fetch") != std::string::npos,
-               "--no-image-fetch: an http image_url refused: %s", x.body.substr(0, 200).c_str());
-        expect(h["images"].as_bool() && !h["image_fetch"].as_bool(), "--no-image-fetch: /health image_fetch false");
-        expect(y.status == 200 && so.image_pads == 0 && t["prompt"].as_string().find("\xEF\xBF\xBD") != std::string_view::npos &&
-                   t["prompt"].as_string().find("picture, not text") == std::string_view::npos && pics.count("/photo.jpg") == before,
-               "--no-image-fetch: the tool result as sent, nothing downloaded (HTTP %d)", y.status);
-    }
-    char what[160];
-    std::snprintf(what, sizeof what, "rewrite (unit), fetcher (cache, 404, redirect, 21 MiB, ftp, silent), image_url, tool results, "
-                                     "--no-image-fetch; picture server downloads %d",
+    char what[192];
+    std::snprintf(what, sizeof what, "rewrite (unit), fetcher (cache, 404, redirect, 21 MiB, ftp, silent); through the server a "
+                                     "picture is refused, a tool result stays as sent; picture server downloads %d",
                   pics.count("/photo.jpg") + pics.count("/pic.png"));
     clock.report("fetch", what);
 }

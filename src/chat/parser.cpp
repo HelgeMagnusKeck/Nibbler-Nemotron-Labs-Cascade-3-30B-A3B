@@ -191,6 +191,8 @@ struct Parser::Impl {
     const text::Tokenizer& tok;
     TokenId think_open_id, think_close_id, call_open_id, call_close_id, im_end_id, eos_id;
     std::span<const ToolSpec> tools;
+    Unknown unknown = Unknown::call;
+    bool think_calls = true;   // a <tool_call> in the thinking may open a call (reset's `think_calls`)
     text::Utf8Stream utf8;
     std::string piece;
 
@@ -232,13 +234,21 @@ struct Parser::Impl {
     size_t fe_pos = 0;
     std::vector<size_t> fe_ends;                  // "</function>" inside the value
     json::Document doc;
-    std::string tmp, value_json;
+    std::string tmp, value_json, raw_call;   // raw_call: a call as the model wrote it (Event::raw)
 
     // events of the current call to push() or finish()
     std::vector<Raw> raw;
     std::string buf;
 
     bool reasoning_like() const { return state == State::reasoning || (state == State::content && think_open); }
+
+    // A call opened in the thinking whose name is not decided yet: if it turns out to be no call, its text so far is
+    // thinking (go_invalid), so until then the reply counts as still thinking (in_thinking()).
+    bool undecided_think_call() const { return state == State::call && think_open && phase == Phase::name; }
+
+    // Whether a <tool_call> in the thinking may open a call: not when the request's call must come after the thinking
+    // (reset's think_calls false), nor when no call could be valid (no tools, and every unknown name is text).
+    bool calls_in_thinking() const { return think_calls && !(unknown == Unknown::text && tools.empty()); }
 
     void event(EventKind kind, std::string_view text, std::string_view nm = {}, std::string_view raw_text = {},
                bool complete = true) {
@@ -269,8 +279,10 @@ struct Parser::Impl {
         if (!quiet) event(EventKind::tool_args, t);
     }
 
-    void reset(bool thinking, std::span<const ToolSpec> t) {
+    void reset(bool thinking, std::span<const ToolSpec> t, Unknown u, bool tc) {
         tools = t;
+        unknown = u;
+        think_calls = tc;
         built.assign(built.size(), false);
         cur_props = &none;
         utf8 = text::Utf8Stream(tok);
@@ -333,6 +345,11 @@ struct Parser::Impl {
                 close_call();
                 return;
             }
+            if (id == think_close_id && undecided_think_call()) {
+                go_invalid();   // no name before </think>: no call, back in the thinking, which this tag ends
+                on_tag(id);
+                return;
+            }
             body += id == think_close_id ? kThinkCloseText : kCallOpenText;
             scan(false);
             return;
@@ -343,7 +360,7 @@ struct Parser::Impl {
             if (id == think_close_id) {
                 state = State::content;
                 think_open = false;
-            } else if (id == call_open_id && track.call_may_open()) {
+            } else if (id == call_open_id && calls_in_thinking() && track.call_may_open()) {
                 pending = true;   // a call opens here if "<function=" follows
                 pending_text.clear();
                 pending_ws = 0;
@@ -409,21 +426,45 @@ struct Parser::Impl {
             event(text_kind(), tmp);
         }
         dropped_nl = 0;
+        if (think_open) {
+            // A call opened in the thinking that is none: its text is thinking, and the reply is back in the thinking
+            // as if the <tool_call> had opened nothing (its tags mean there what they mean there).
+            reasoning(kCallOpenText);
+            reasoning(body);
+            body.clear();
+            state = State::reasoning;
+            think_open = false;
+            return;
+        }
         event(text_kind(), kCallOpenText);
     }
 
     void close_call() {
         scan(true);
         dropped_nl = 0;
-        if (phase == Phase::invalid) {
-            event(text_kind(), kCallCloseText);
-        } else {
-            event(EventKind::tool_end, args_json(), name);
+        if (state == State::reasoning) {   // a call from the thinking that was none (go_invalid): the tag is text
+            reasoning(kCallCloseText);
+            return;
+        }
+        const bool valid = phase != Phase::invalid;
+        if (valid) {
+            raw_call.assign(kCallOpenText);
+            raw_call += body;
+            raw_call += kCallCloseText;
+            event(EventKind::tool_end, args_json(), name, raw_call);
             ++calls_done;
+        } else {
+            event(text_kind(), kCallCloseText);
         }
         state = State::content;
-        lead = true;
+        lead = valid;   // the newlines after a call go; after a call that became text they are text too
         body.clear();
+    }
+
+    bool offered(std::string_view n) const {
+        for (const ToolSpec& t : tools)
+            if (t.name == n) return true;
+        return false;
     }
 
     const schema::Properties* find_tool(std::string_view n) {
@@ -517,6 +558,11 @@ struct Parser::Impl {
                         continue;
                     }
                     name.assign(body, pos + kFuncOpen.size(), gt - pos - kFuncOpen.size());
+                    if (unknown != Unknown::call && !offered(name) &&
+                        (unknown == Unknown::text || !tool_name_like(name))) {
+                        go_invalid();   // no call: the text as written (README "How it works", 3.)
+                        continue;
+                    }
                     call_index = calls_started++;
                     cur_props = find_tool(name);
                     event(EventKind::tool_start, name);
@@ -787,7 +833,9 @@ struct Parser::Impl {
             if (phase == Phase::name) {   // no function name yet: the text as written
                 scan(true);
             } else if (phase == Phase::done) {   // only </tool_call> is missing
-                event(EventKind::tool_end, args_json(), name);
+                raw_call.assign(kCallOpenText);
+                raw_call += body;
+                event(EventKind::tool_end, args_json(), name, raw_call);
                 ++calls_done;
             } else if (phase != Phase::invalid) {
                 quiet = true;   // the client has the pieces so far; the arguments as far as they go
@@ -820,10 +868,20 @@ struct Parser::Impl {
     }
 };
 
-Parser::Parser(const text::Tokenizer& tok) : impl_(std::make_unique<Impl>(tok)) { impl_->reset(true, {}); }
+bool tool_name_like(std::string_view name) noexcept {
+    if (name.empty() || name.size() > 128) return false;
+    for (const char c : name)
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'))
+            return false;
+    return true;
+}
+
+Parser::Parser(const text::Tokenizer& tok) : impl_(std::make_unique<Impl>(tok)) { impl_->reset(true, {}, Unknown::call, true); }
 Parser::~Parser() = default;
 
-void Parser::reset(bool thinking, std::span<const ToolSpec> tools) { impl_->reset(thinking, tools); }
+void Parser::reset(bool thinking, std::span<const ToolSpec> tools, Unknown unknown, bool think_calls) {
+    impl_->reset(thinking, tools, unknown, think_calls);
+}
 
 bool Parser::push(TokenId id, std::vector<Event>& out) {
     Impl& p = *impl_;
@@ -864,7 +922,7 @@ void Parser::finish(EndReason reason, std::vector<Event>& out) {
 }
 
 bool Parser::ended() const noexcept { return impl_->state == Impl::State::ended; }
-bool Parser::in_thinking() const noexcept { return impl_->reasoning_like(); }
+bool Parser::in_thinking() const noexcept { return impl_->reasoning_like() || impl_->undecided_think_call(); }
 uint32_t Parser::calls_complete() const noexcept { return impl_->calls_done; }
 bool Parser::call_cut() const noexcept { return impl_->cut; }
 

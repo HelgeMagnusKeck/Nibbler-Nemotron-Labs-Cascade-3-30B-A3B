@@ -149,37 +149,49 @@ share of a chunk is still learning (`plan_rows`).
 
 Measured on 2026-12-25 on a Surface with the RTX Spark N1X (Blackwell, `sm_121a`, 48 SMs, 128 GB LPDDR5X of which 64 GB
 are the GPU's share, Windows 11 on Arm, CUDA 13.5), with the server's defaults there: 256K context, no warm hold. All
-2,944 routed experts are on the GPU, so nothing is computed by the cores or streamed. The server took about 19.5 GB of
-the GPU's memory (`nvidia-smi`, the reading with the server less the one without) and started in 8.7 s.
+2,944 routed experts are on the GPU, so nothing is computed by the cores or streamed. The server takes 20 GB of the GPU's
+memory and starts in 8 s.
 
-One full run of `tools/cbench.py`. The laptop's column is the better of its two runs above. The prompts come from
-`src/`, which changed a little in between (the rewrite's prompt is 2,684 tokens here, 2,565 there), and the laptop ran
-with a 64K context, so the two columns compare the machines only roughly.
+`tools/cbench.py` in one session, each run with a fresh server on a quiet machine, the versions in the order first, now,
+draft model, draft model, now, first; means of two runs. "First" is the first version for this machine, of the same
+morning. The laptop's column is the better of its two runs above; its prompts are a little shorter (they come from `src/`)
+and its context is 64K, so it compares the machines only roughly.
 
-| Test | Prompt | Written | Drafts kept | N1X tok/s | Laptop tok/s |
+| Test | Prompt | First, tok/s | Now, tok/s | With the draft model | Laptop |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| New code | 57 | 1,024 | 25 / 36 | 125.7 | 100.6 |
-| Rewrite | 2,684 | 2,048 | 1,592 / 1,639 | 242.3 | 180.3 |
-| Edit | 1,631 | 1,577 | 1,242 / 1,303 | 237.1 | 180.5 |
-| Prose | 48 | 518 | 0 / 0 | 124.5 | 99.8 |
-| Think then code | 73 | 3,072 | 369 / 518 | 130.4 | 112.7 |
-| Rewrite in 40K | 39,555 | 1,613 | 1,310 / 1,428 | 199.9 | 161.7 |
+| New code | 57 | 124 | 143 | 163 | 100.6 |
+| Rewrite | 2,959 | 238 | 875 | 890 | 180.3 |
+| Edit | 1,631 | 234 | 846 | 826 | 180.5 |
+| Prose | 48 | 126 | 135 | 133 | 99.8 |
+| Think then code | 73 | 127 | 150 | 181 | 112.7 |
+| Rewrite in 40K | 42,253 | 167 | 699 | 686 | 161.7 |
 
-| Read | N1X tok/s | s | Laptop tok/s |
-| ---: | ---: | ---: | ---: |
-| 2,068 | 10,247 | 0.202 | 2,812 |
-| 4,116 | 11,998 | 0.343 | 4,257 |
-| 8,211 | 12,301 | 0.667 | 6,901 |
-| 16,404 | 10,459 | 1.568 | 6,534 |
-| 32,788 | 10,102 | 3.246 | 6,667 |
-| 61,460 | 7,966 | 7.716 | 6,162 |
-| 39,555 (rewrite in 40K) | 9,193 | 4.303 | 6,742 |
+| Read | First, tok/s | Now, tok/s | Now, s | Laptop |
+| ---: | ---: | ---: | ---: | ---: |
+| 2,068 | 9,917 | 12,293 | 0.17 | 2,812 |
+| 4,116 | 12,290 | 15,845 | 0.26 | 4,257 |
+| 8,211 | 12,538 | 16,741 | 0.49 | 6,901 |
+| 16,404 | 11,626 | 15,737 | 1.04 | 6,534 |
+| 32,788 | 10,416 | 14,462 | 2.27 | 6,667 |
+| 61,460 | 8,348 | 12,793 | 4.80 | 6,162 |
 
-Agent turns 2-6 were read in 1.18 s together (laptop 3.38 s), 0.19-0.28 s each. The first token came after 0.10 s with
-the 30-token prompt and 0.68 s with 8K (laptop 0.15 and 1.20 s).
+With `--prompt-4bit` (off by default, slightly less exact) the same prompts are read at 12,641 / 17,407 / 19,212 / 18,181 /
+16,627 / 14,376 tok/s, 12 to 17 % faster from 4K on (means of two runs, alternating with the default in one session).
 
-A shorter run the evening before gave new code 124.1, rewrite 236.0 and reads of 9,909 / 11,624 / 11,881 / 10,986 /
-9,683 / 7,937 tok/s from 2K to 60K: within about 5 % of the tables.
+Agent turns 2-6 were read in 1.18 s together (first 1.55 s, laptop 3.38 s). The first token came after 0.07 s with the
+30-token prompt and 0.52 s with 8K (first 0.10 and 0.74 s, laptop 0.15 and 1.20 s).
+
+Rewrites and edits gained most: a step checks up to 63 drafted tokens there, where the laptop's checks 7.
+
+**Several requests at once** (`--slots 8`, each writes a program or solves a puzzle of its own; all requests' tok/s
+together, means of two runs):
+
+| At once | New code | Think then code | Prose | New code, draft model | Think then code, draft model |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 131 | 139 | 128 | 157 | 159 |
+| 2 | 189 | 188 | 188 | 196 | 216 |
+| 4 | 242 | 236 | 242 | 234 | 254 |
+| 8 | 292 | 282 | 290 | 291 | 325 |
 
 **Accuracy there.** The engine equals the numpy NVFP4 reference on the first test prompt to a KL of 1.3e-3 read token
 by token, and 7.5e-5 in the most exact prompt form. The FP8 prompt products, the default on both machines, cost more on some
@@ -245,10 +257,19 @@ on this laptop, with this model or any other, so it has no numbers here. There a
 Upstream Nibbler measured Basalt 0.8.0 with Qwen4-35B-A3B on the RTX Spark. Those figures are for another machine
 and another model, so they are not comparable with this page.
 
-**The DFlash 2 drafter** does not pay in Nibbler-Cascade. On the engine's own hidden states it kept 1.10 of 7 drafts
-on new code with thinking off, and 1.68-2.01 with thinking on. A round with 1 draft costs about 18.5 ms for 1.66
-tokens, against 11 ms for one plain token: each extra row brings cold experts of its own for the cores. It is not
-built.
+**The DFlash 2 drafter** (`--drafter-dir`, off by default) was built on 2026-12-25. On the RTX Spark it writes new code 14 %
+and thinking plus code 20 % faster ([above](#on-the-rtx-spark-n1x)). On this laptop it is not worth it for coding agents. It
+takes the place of 55 experts on the GPU, and each extra row of a step brings cold experts of its own for the cores.
+`tools/cbench.py` on 2026-12-25, both runs of each, in the order without, with, with, without:
+
+| Test | Without, tok/s | With the drafter, tok/s |
+| --- | ---: | ---: |
+| New code | 100.4 / 102.6 | 105.5 / 106.3 |
+| Rewrite | 191.5 / 190.1 | 156.5 / 156.3 |
+| Edit | 190.2 / 195.5 | 162.6 / 160.3 |
+| Prose | 102.4 / 102.8 | 99.9 / 98.5 |
+| Think then code | 100.9 / 132.7 | 142.4 / 126.0 |
+| Read 8K | 6,953 / 6,991 | 6,742 / 6,770 |
 
 ## How the numbers got here
 

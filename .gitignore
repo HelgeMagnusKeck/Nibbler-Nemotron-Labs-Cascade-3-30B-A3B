@@ -10,3 +10,6 @@ __pycache__/
 /docs/spec/*.md
 /lab/**/README.md
 /src/nh/LEVERS.md
+/docs/laptop-check.md
+/tools/check4070.ps1
+/tools/check4070/

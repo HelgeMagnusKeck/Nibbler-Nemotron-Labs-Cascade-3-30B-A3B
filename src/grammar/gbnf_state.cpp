@@ -20,14 +20,16 @@ constexpr size_t kListMax = 8192;         // a fill result of up to this many id
 
 inline void set_bit(uint32_t* w, int32_t id) { w[static_cast<uint32_t>(id) >> 5] |= 1u << (id & 31); }
 
-// w = (or |=) every base id below `base` that is not in the ascending list `ids`.
+// w = (or |=) every byte token's id, [lo, hi), that is not in the ascending list `ids`.
 template <bool kOr>
-void complement(uint32_t* w, const uint32_t* ids, uint32_t n, int32_t base) {
-    const uint32_t full = static_cast<uint32_t>(base) >> 5, rem = static_cast<uint32_t>(base) & 31;
-    const uint32_t words = full + (rem ? 1 : 0);
+void complement(uint32_t* w, const uint32_t* ids, uint32_t n, int32_t lo, int32_t hi) {
+    const uint32_t first = static_cast<uint32_t>(lo) >> 5, full = static_cast<uint32_t>(hi) >> 5;
+    const uint32_t rem = static_cast<uint32_t>(hi) & 31, words = full + (rem ? 1 : 0);
+    if constexpr (!kOr) std::memset(w, 0, static_cast<size_t>(first) * sizeof(uint32_t));
     uint32_t j = 0;
-    for (uint32_t wi = 0; wi < words; ++wi) {
-        const uint32_t keep = wi < full ? ~0u : (1u << rem) - 1;
+    for (uint32_t wi = first; wi < words; ++wi) {
+        uint32_t keep = wi < full ? ~0u : (1u << rem) - 1;
+        if (wi == first) keep &= ~0u << (lo & 31);
         uint32_t rej = 0;
         while (j < n && (ids[j] >> 5) == wi) rej |= 1u << (ids[j++] & 31);
         if constexpr (kOr) w[wi] |= keep & ~rej;
@@ -40,7 +42,7 @@ void complement(uint32_t* w, const uint32_t* ids, uint32_t n, int32_t base) {
 class Matcher final : public State {
 public:
     explicit Matcher(std::shared_ptr<const Compiled> p)
-        : p_(std::move(p)), m_(p_->m), k_(p_->masks), tok_(*p_->tok), base_(p_->base_tokens), vocab_(p_->vocab) {
+        : p_(std::move(p)), m_(p_->m), k_(p_->masks), tok_(*p_->tok), first_(p_->first_byte), vocab_(p_->vocab) {
         fr_.reset(1);
         const size_t depth = tok_.max_token_bytes() + 2;
         lv_.resize(depth);
@@ -57,7 +59,7 @@ public:
         const Entry& cur = ring_[head_];
         Entry& nx = ring_[(head_ + 1) % kRing];
         bool end = false;
-        if (id >= base_ && id < vocab_) {
+        if (id >= 0 && id < first_) {
             nx.cfg.clear();
             vis_.clear();
             auto bottom = [&](int32_t, int32_t, std::vector<Cfg>&) { end = true; };
@@ -67,7 +69,7 @@ public:
                     if (m_.specs[e].arg == id) expand(m_, Cfg{m_.specs[e].node, c.below}, fr_, vis_, work_, nx.cfg, bottom);
             }
             if (nx.cfg.empty() && !end) return false;
-        } else if (id >= 0 && id < base_) {
+        } else if (id >= first_ && id < vocab_) {
             const std::string_view b = tok_.token_bytes(id);
             if (b.empty() || !step_bytes(b, cur.cfg, nx.cfg, end)) return false;
         } else {
@@ -212,8 +214,8 @@ private:
                 for (uint32_t i = 0; i < nm.len; ++i) set_bit(w, static_cast<int32_t>(d[i]));
                 break;
             case NodeMask::kReject:
-                if (first) complement<false>(w, d, nm.len, base_);
-                else complement<true>(w, d, nm.len, base_);
+                if (first) complement<false>(w, d, nm.len, first_, vocab_);
+                else complement<true>(w, d, nm.len, first_, vocab_);
                 break;
             case NodeMask::kDelta: {
                 if (scratch_.empty()) scratch_.resize(static_cast<size_t>(kMaskWords));
@@ -354,7 +356,7 @@ private:
     const Machine& m_;
     const Masks& k_;
     const text::Tokenizer& tok_;
-    const int32_t base_, vocab_;
+    const int32_t first_, vocab_;
     Frames fr_;
     Visited vis_;
     std::vector<Cfg> work_, a_, b_;

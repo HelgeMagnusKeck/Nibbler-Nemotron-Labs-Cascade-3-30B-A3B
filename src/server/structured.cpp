@@ -1,5 +1,5 @@
 // structured.cpp - the server's half of structured output (structured.h): the format's fields, which grammar a request
-// gets, its text from src/grammar's writers, and the Program cache. The engine masks the rows; src/grammar compiles.
+// gets, its text from src/grammar's writers, and the Program cache. The engine holds the reply to it; src/grammar compiles.
 #include "src/server/structured.h"
 
 #include <algorithm>
@@ -12,8 +12,8 @@ namespace fp4::server {
 
 namespace {
 
-constexpr int32_t kImEnd = 248046;
-constexpr int32_t kToolCall = 248058;   // <tool_call>: the trigger of a strict call the model opens itself
+constexpr int32_t kImEnd = 11;      // <|im_end|>; <[11]> in the grammar texts below
+constexpr int32_t kToolCall = 14;   // <tool_call>, <[14]>: the trigger of a strict call the model opens itself
 
 std::string brief(const json::Value& v) {
     std::string s;
@@ -143,7 +143,7 @@ GrammarPlan plan_grammar(const AnswerFormat& format, std::span<const GrammarTool
         p.shape = GrammarShape::calls;
         p.tools = std::move(may);
         p.min_calls = 1;
-        p.max_calls = parallel ? -1 : 1;
+        p.max_calls = parallel && choice == chat::ToolChoice::required ? -1 : 1;   // a named choice: one call
         p.start = answer;
         return p;
     }
@@ -185,7 +185,7 @@ bool grammar_text(const GrammarPlan& plan, const AnswerFormat& format, std::span
         case GrammarShape::one_call: {
             // Not parallel: the call's grammar goes on to <|im_end|>, so the first call is the last.
             const std::vector<grammar::ToolSpec> specs = tool_specs(tools, plan.tools);
-            if (plan.max_calls == 1) gbnf = "root ::= call root-ws <[248046]>\nroot-ws ::= [ \\t\\n]{0,16}\n";
+            if (plan.max_calls == 1) gbnf = "root ::= call root-ws <[11]>\nroot-ws ::= [ \\t\\n]{0,16}\n";
             if (grammar::tool_call_rules(specs, plan.max_calls == 1 ? "call" : "root", ids, gbnf, err)) return true;
             blame_tool(tools, plan.tools, err, param);
             return false;
@@ -194,9 +194,9 @@ bool grammar_text(const GrammarPlan& plan, const AnswerFormat& format, std::span
             // The JSON answer or a run of calls, never both, then <|im_end|>; white space before, between and after
             // bounded (an unbounded run lets a model write blank lines until the cap). The writers' helper rules
             // begin with "answer-" and "call-", ours with "root-".
-            gbnf = plan.max_calls == 1 ? "root ::= root-ws ( answer | root-call ) root-ws <[248046]>\n"
-                                       : "root ::= root-ws ( answer root-ws | root-call ( root-ws root-call )* ) <[248046]>\n";
-            gbnf += "root-call ::= <[248058]> call\n"
+            gbnf = plan.max_calls == 1 ? "root ::= root-ws ( answer | root-call ) root-ws <[11]>\n"
+                                       : "root ::= root-ws ( answer root-ws | root-call ( root-ws root-call )* ) <[11]>\n";
+            gbnf += "root-call ::= <[14]> call\n"
                     "root-ws ::= [ \\t\\n]{0,16}\n";
             if (format.schema) {
                 if (!grammar::schema_rules(*format.schema, "answer", options, gbnf, err)) {

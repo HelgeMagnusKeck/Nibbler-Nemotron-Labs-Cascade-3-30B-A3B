@@ -2,6 +2,8 @@
 // generating routes of the four families). Not part of the component's interface.
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -51,6 +53,15 @@ struct ApiServer::Impl {
     std::mutex active_mu;
     std::unordered_map<SlotId, ActiveRequest> active;
 
+    // /v1/status's counts, kept by the connection threads on the server's side of the answer. preparing: requests
+    // checked, encoded, fetched or run through the image encoder before the engine has them (generate.cpp
+    // PrepareCount). taken: requests the engine took (Generation::count_taken, once the first pass is submitted);
+    // ended: those that ended (Generation::finish, before the answer's end goes out, or the destructor after an
+    // exception, once the engine confirmed the cancel it sends). The engine's snapshot is published after a round, so it can still show a request whose answer a
+    // client already has, or not show one just taken; these cannot. taken and ended only grow, ended <= taken; a
+    // request moves from preparing to taken before it leaves preparing.
+    std::atomic<int64_t> preparing{0}, taken{0}, ended{0};
+
     // The vocabulary sorted by bytes, for a forced call's name constraint (src/chat/call_names.h, README "Call
     // names") and for compiling grammars (structured output): built by the first request that needs it (about 50 ms,
     // 1 MB), then read-only.
@@ -81,6 +92,7 @@ struct ApiServer::Impl {
     void slots(net::Response& res);
     void models(net::Response& res, std::string_view id);
     void metrics_route(net::Response& res);
+    void status_route(net::Response& res);
     void monitor_route(net::Request& req, net::Response& res);
     void agents_route(net::Request& req, net::Response& res, std::string_view path);
     void routes_route(net::Request& req, net::Response& res);

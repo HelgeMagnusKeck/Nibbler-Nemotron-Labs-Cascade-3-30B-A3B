@@ -79,4 +79,41 @@ inline std::vector<std::string> strip_line_numbers(std::string_view text) {
     return runs;
 }
 
+// The text with the prefixes of strip_line_numbers' runs removed in place, every other line as it is (the diff and
+// JSON views of copy_views.h, levers 85 and 86, start from a file's text without its numbers).
+inline std::string without_line_numbers(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    std::string cur;
+    size_t first = 0;   // where the current run's first line starts in text
+    int lines = 0, sep = 0;
+    int64_t last = 0;
+    auto close = [&](size_t end) {
+        if (lines >= 2) out += cur;
+        else if (lines == 1) out.append(text.substr(first, end - first));   // a lone numbered line stays as it is
+        cur.clear();
+        lines = 0;
+    };
+    for (size_t pos = 0; pos < text.size();) {
+        const size_t nl = text.find('\n', pos);
+        const size_t end = nl == std::string_view::npos ? text.size() : nl + 1;
+        const std::string_view line = text.substr(pos, end - pos);
+        const size_t start = pos;
+        pos = end;
+        const line_numbers_detail::Prefix p = line_numbers_detail::parse(line);
+        if (p.sep == 0) {
+            close(start);
+            out.append(line);
+            continue;
+        }
+        if (lines > 0 && (p.sep != sep || p.number != last + 1)) close(start);
+        if (lines == 0) sep = p.sep, first = start;
+        cur.append(line.substr(p.length));
+        last = p.number;
+        ++lines;
+    }
+    close(text.size());
+    return out;
+}
+
 }  // namespace fp4::text

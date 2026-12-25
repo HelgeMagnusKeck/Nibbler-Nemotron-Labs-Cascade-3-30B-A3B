@@ -93,7 +93,7 @@ inline ModelPaths find_models(const ModelFlags& f, const std::filesystem::path& 
 
 // One line for the start log: where the model files come from.
 inline std::string describe_models(const ModelPaths& p) {
-    const std::string dev = dev_from_env() ? std::format("NIBBLER_MODELS {}", std::getenv("NIBBLER_MODELS"))
+    const std::string dev = dev_from_env() ? std::format("NIBBLER_MODELS or NIBBLER_MODEL_DIR, checkpoint {}", dev_model_dir())
                                            : std::string("this machine's development folders");
     std::string s = p.root.empty()  ? std::format("{} (no {})", dev, p.exe_root)
                     : p.root_found ? std::format("{} (next to the program)", p.root)

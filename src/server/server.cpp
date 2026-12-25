@@ -10,6 +10,7 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
@@ -263,6 +264,7 @@ void ApiServer::Impl::dispatch(net::Request& req, net::Response& res) {
         if (path == "/props") return props(res);
         if (path == "/slots") return slots(res);
         if (path == "/metrics") return metrics_route(res);
+        if (path == "/v1/status") return status_route(res);   // not /status: Basalt's is another object
         if (path == "/api/monitor") return monitor_route(req, res);
         if (path == "/api/agents" || path == "/api/agents/detail") return agents_route(req, res, path);
         if (path == "/api/routes") return routes_route(req, res);
@@ -326,9 +328,11 @@ void ApiServer::Impl::props(net::Response& res) {
     std::string s;
     JsonOut j(s);
     j.obj().key("default_generation_settings").obj().kv_int("n_ctx", n_ctx).key("params").obj();
-    j.kv_num("temperature", 1.0).kv_num("top_p", 0.95).kv_int("top_k", 20).kv_int("n_predict", -1).end_obj().end_obj();
+    const Sampling defaults;   // what a request that names none gets
+    j.kv_num("temperature", round_to(defaults.temperature, 6)).kv_num("top_p", round_to(defaults.top_p, 6));
+    j.kv_int("top_k", defaults.top_k).kv_int("n_predict", -1).end_obj().end_obj();
     j.kv_int("total_slots", st.total_slots).kv("model_alias", cfg.model_id);
-    j.kv("chat_template", "qwen4 encoder (src/chat, from encoding_qwen4.py)");
+    j.kv("chat_template", "nemotron cascade-3 encoder (src/chat, the checkpoint's chat_template.jinja)");
     j.key("modalities").obj().kv_bool("vision", vision.images()).kv_bool("video", vision.video()).end_obj();
     j.kv_bool("models_autoload", false).kv_bool("is_sleeping", false);
     j.key("chat_template_caps").obj().kv_bool("supports_tool_calls", true).kv_bool("supports_parallel_tool_calls", true);
@@ -338,8 +342,11 @@ void ApiServer::Impl::props(net::Response& res) {
     j.key("nibbler").obj().kv("version", kVersion).kv_bool("dense_w4", st.dense_w4).key("capabilities").arr().str("logprobs");
     if (vision.images()) j.str("vision");
     if (vision.video()) j.str("video");
-    j.end_arr().end_obj();
-    j.end_obj();
+    j.end_arr();
+    // the engine's memory by part (the names of --plan's "need") and its options in effect
+    if (const std::string m = engine.memory(); !m.empty()) j.key("memory").raw(m);
+    if (const std::string o = engine.options(); !o.empty()) j.key("options").raw(o);
+    j.end_obj().end_obj();
     send_json(res, 200, s);
 }
 
@@ -409,6 +416,41 @@ void ApiServer::Impl::models(net::Response& res, std::string_view id) {
     send_json(res, 200, s);
 }
 
+// GET /v1/status (the shape of a Basalt 0.10.0 capture, the same as the Mistral fork's; README "GET /v1/status"): the
+// part of Basalt's object that tools read to wait until the server is idle or to see whether others used it meanwhile.
+// concurrency: running (requests in a slot), queued (every other request being handled: still being prepared before
+// the engine, in the engine's queue, not yet picked up, between two passes, or finished by the engine with its end not
+// yet processed by the connection thread), serving (the slots). activity: requests (every request the engine took, so
+// it only grows; equal to /metrics totals.requests once those have ended, an internal error's end included) and
+// in_flight (running + queued, as Basalt's). The counts are the server's own (Impl::preparing, taken, ended), which a
+// client's answer cannot outrun; the engine's snapshot only splits them into running and queued. A request refused
+// before the engine is in queued while it is checked, never in requests. checkpoint: the checkpoint folder's name
+// beside model, the alias (--alias), so a client can tell which weights answer; the name only, never the path.
+void ApiServer::Impl::status_route(net::Response& res) {
+    // In this order: a request moves from preparing to taken to ended, so it is never missed, at worst counted twice
+    // for a moment.
+    const int64_t preparing_n = preparing.load();
+    const int64_t ended_n = ended.load();
+    const int64_t taken_n = taken.load();
+    const int64_t in_engine = taken_n - ended_n;
+    const StatusSnapshot st = engine.status();
+    int64_t busy = 0;
+    for (int32_t r = 0; r < st.total_slots && r < kMaxSlots; ++r) busy += st.slots[static_cast<size_t>(r)].request != 0;
+    const int64_t running = std::min(busy, in_engine);   // a slot the snapshot still shows after the answer went out
+    const int64_t queued = in_engine - running + preparing_n;
+    std::string s;
+    JsonOut j(s);
+    j.obj().kv("engine", std::string("nibbler ") + kVersion).kv("model", cfg.model_id);
+    if (cfg.checkpoint.empty()) j.kv_null("checkpoint");
+    else j.kv("checkpoint", cfg.checkpoint);
+    j.key("concurrency").obj().kv_int("running", running).kv_int("queued", queued).kv_int("serving", st.total_slots);
+    j.end_obj().key("activity").obj().kv_int("requests", taken_n).kv_int("in_flight", running + queued).end_obj();
+    j.key("context").obj().kv_int("native", n_ctx).kv_int("max_positions", n_ctx).end_obj();
+    j.key("dialects").arr().str("/v1/chat/completions").str("/v1/messages").str("/v1/responses").end_arr();
+    j.end_obj();
+    send_json(res, 200, s);
+}
+
 void ApiServer::Impl::metrics_route(net::Response& res) {
     const StatusSnapshot st = engine.status();
     std::string engine_json;
@@ -417,6 +459,9 @@ void ApiServer::Impl::metrics_route(net::Response& res) {
     j.kv_int("queued", st.queued).kv_int("rounds", static_cast<int64_t>(st.round)).kv_int("text_prompt", 0);
     // the conversation cache (engine_api.h CacheStatus): hit rate, tokens not read again, evictions, snapshot pool
     const CacheStatus& c = st.cache;
+    // how full the context's cache is: tokens whose K and V lie on the GPU, and in the host tier
+    j.key("context").obj().kv_int("size", st.n_ctx).kv_int("used", c.tokens).kv_int("host_size", c.host_tokens_max);
+    j.kv_int("host_used", c.host_tokens).end_obj();
     j.key("cache").obj().kv_int("conversations", c.conversations).kv_int("idle", c.idle);
     j.kv_int("lookups", c.lookups).kv_int("hits", c.hits).kv_int("tokens_reused", c.tokens_reused);
     j.kv_int("evictions", c.evictions).kv_int("snapshots_used", c.snapshots_used).kv_int("snapshots", c.snapshots);
@@ -426,7 +471,11 @@ void ApiServer::Impl::metrics_route(net::Response& res) {
     j.kv_int("evictions_pages", c.evictions_pages).kv_int("evictions_branched", c.evictions_branched);
     j.kv_int("snapshots_thinned", c.snapshots_thinned).kv_int("snapshots_dropped", c.snapshots_dropped);
     j.kv_int("divergences", c.divergences).kv_int("divergence_tokens_lost", c.divergence_tokens_lost);
-    j.kv_int("divergence_last_at", c.divergence_last_at).kv_int("divergence_last_ideal", c.divergence_last_ideal).end_obj();
+    j.kv_int("divergence_last_at", c.divergence_last_at).kv_int("divergence_last_ideal", c.divergence_last_ideal);
+    j.kv_int("ahead_reads", c.ahead_reads).kv_int("ahead_tokens", c.ahead_tokens).kv_int("ahead_hits", c.ahead_hits);
+    j.kv_int("ahead_used", c.ahead_used).kv_int("ahead_cancelled", c.ahead_cancelled);
+    j.kv_int("ahead_dropped", c.ahead_dropped).kv_num("ahead_ms", c.ahead_ms);
+    j.kv_num("ahead_part_max_ms", c.ahead_part_max_ms).end_obj();
     if (st.ngram_ssd)
         j.key("ngram_ssd").obj().kv_int("pages", static_cast<int64_t>(st.ngram_pages)).kv_int("hits", static_cast<int64_t>(st.ngram_hits))
             .kv_int("ssd_reads", static_cast<int64_t>(st.ngram_reads)).kv_int("stage_us", static_cast<int64_t>(st.ngram_us)).end_obj();
@@ -566,7 +615,9 @@ void ApiServer::Impl::tokenize(net::Request& req, net::Response& res) {
     json::Document doc;
     const json::Value* root = nullptr;
     if (!parse_body(req, res, doc, root)) return;
-    const json::Value& content = (*root)["content"];
+    // "content" as llama.cpp names it, "prompt" as vLLM does (RigMark's prefill lane; its add_special_tokens changes
+    // nothing here: Qwen's tokenizer adds no BOS)
+    const json::Value& content = (*root)["content"].is_null() ? (*root)["prompt"] : (*root)["content"];
     if (!content.is_string()) return send_error(res, 400, "invalid_request_error", "content: send a string");
     const json::Value& ps = (*root)["parse_special"];
     std::vector<int32_t> ids;

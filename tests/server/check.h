@@ -10,6 +10,7 @@
 #include <string_view>
 #include <vector>
 
+#include "src/chat/chat.h"
 #include "src/json/json.h"
 #include "src/server/fake_engine.h"
 #include "src/server/server.h"
@@ -147,6 +148,20 @@ struct StreamReply {
 };
 StreamReply read_chat_stream(std::string_view body);
 
+// A captured Basalt request of tests/golden/basalt/agent or chat, replayed with this model's own ids: the captures were
+// made with Qwen4, whose prompts and vocabulary differ, but what a client sends and gets back is the same API. `prompt`
+// is what this server's encoder makes of the request, `reply` the text Qwen4 wrote, in this vocabulary. Where the
+// capture ended at its token cap, `body` carries this reply's length as the cap, so the texts stay equal.
+struct Golden {
+    J doc;                       // the capture's file
+    std::string name, body;      // "agent/01_off_call", the request to send
+    std::vector<int32_t> prompt, reply;
+    std::vector<TokenInfo> info; // one per reply id: the capture's log-probabilities in turn
+    bool scripted = false;       // the capture recorded what the model wrote (the others repeat such a request)
+};
+// All 27 in the order of their names, empty when one cannot be read; each is scripted into `engine`.
+std::vector<std::unique_ptr<Golden>> load_goldens(const text::Tokenizer& tok, const std::string& repo, FakeEngine& engine);
+
 // The sections.
 void test_golden(const text::Tokenizer& tok, const std::string& repo);
 void test_routes(const text::Tokenizer& tok, const std::string& repo);
@@ -168,9 +183,13 @@ void test_fetch(const text::Tokenizer& tok, const std::string& repo);
 void test_model_view(const text::Tokenizer& tok);
 void test_cache_salt(const text::Tokenizer& tok);
 void test_cache_prompt(const text::Tokenizer& tok);
+void test_watched(const text::Tokenizer& tok);
 void test_cache_divergence(const text::Tokenizer& tok);
 void test_prediction(const text::Tokenizer& tok);
 void test_toolmask(const text::Tokenizer& tok);
 void test_structured(const text::Tokenizer& tok);
+void test_fetch_guard();
+void test_tool_rules(const text::Tokenizer& tok);
+void test_options();
 
 }  // namespace fp4::server::test

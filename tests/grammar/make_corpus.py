@@ -336,7 +336,7 @@ corpus["formats"] = {
     "schema": obj(fmt_props, required=[]),
     "valid": [
         {"date": "2024-02-29", "time": "23:59:59Z", "when": "2026-12-22T08:30:00.123+01:00",
-         "duration": "P1Y2M3DT4H5M6S", "email": "ops@nibbler.dev", "host": "api.example.com", "ipv4": "<lan-address>",
+         "duration": "P1Y2M3DT4H5M6S", "email": "ops@nibbler.dev", "host": "api.example.com", "ipv4": "203.0.113.7",
          "ipv6": "2001:db8::1", "id": "123e4567-e89b-12d3-a456-426614174000",
          "link": "https://example.com/path?q=1#frag", "ref": "../a/b?c#d", "pointer": "/a~1b/0", "rel": "1/a"},
         {"date": "2000-02-29", "time": "00:00:00-05:30", "when": "1999-12-31T23:59:59Z", "duration": "P3W",

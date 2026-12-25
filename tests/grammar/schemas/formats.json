@@ -67,7 +67,7 @@
       "duration": "P1Y2M3DT4H5M6S",
       "email": "ops@nibbler.dev",
       "host": "api.example.com",
-      "ipv4": "<lan-address>",
+      "ipv4": "203.0.113.7",
       "ipv6": "2001:db8::1",
       "id": "123e4567-e89b-12d3-a456-426614174000",
       "link": "https://example.com/path?q=1#frag",
