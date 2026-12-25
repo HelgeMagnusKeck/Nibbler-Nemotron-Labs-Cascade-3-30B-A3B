@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="149" viewBox="0 0 1120 149" role="img" aria-label="The checkpoint: nvidia/Nemotron-Labs-Cascade-3-30B-A3B, Xylolabs' NVFP4 build (ModelOpt): routed experts in NVFP4, the rest BF16 · OpenMDW 1.1; 31.6 B parameters; 20.9 GB the checkpoint">
+<rect width="1120" height="149" rx="14" fill="#111111"/>
+<g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif">
+<rect x="24.5" y="24.5" width="671.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="24.0" y="36.0" width="3" height="77.0" fill="#76b900"/>
+<text x="46" y="62" font-size="13" font-weight="600" letter-spacing="1.5" fill="#76b900">THE CHECKPOINT BOTH RUN</text>
+<text x="46" y="92" font-size="28" font-weight="600" fill="#efefef">nvidia/Nemotron-Labs-Cascade-3-30B-A3B</text>
+<text x="46" y="114" font-size="13" fill="#9c9c9c">Xylolabs' NVFP4 build (ModelOpt): routed experts in NVFP4, the rest BF16 · OpenMDW 1.1</text>
+<rect x="712.5" y="24.5" width="183.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="712.0" y="36.0" width="3" height="77.0" fill="#76b900"/>
+<text x="732" y="72" font-size="34" font-weight="600" fill="#efefef">31.6 B</text>
+<text x="732" y="96" font-size="14" fill="#efefef">parameters</text>
+<text x="732" y="114" font-size="12" fill="#9c9c9c">3.2 B active per token</text>
+<rect x="912.5" y="24.5" width="183.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="912.0" y="36.0" width="3" height="77.0" fill="#76b900"/>
+<text x="932" y="72" font-size="34" font-weight="600" fill="#efefef">20.9 GB</text>
+<text x="932" y="96" font-size="14" fill="#efefef">the checkpoint</text>
+<text x="932" y="114" font-size="12" fill="#9c9c9c">5 shards, loads in 6-10 s</text>
+</g>
+</svg>

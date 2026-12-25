@@ -13,12 +13,12 @@ import sys
 NAME = "Nibbler-Cascade"
 WHAT = "NVFP4 MoE inference engine"
 TAG = "PREVIEW"                                # after the description; remove it when the server is no preview any more
-RUNS = ("for an 8 GB laptop GPU \u00b7 RTX 4070 Laptop + i7-13800H \u00b7 "
-        "nvidia/Nemotron-Labs-Cascade-3-30B-A3B")   # the checkpoint it runs
+RUNS = ("for two laptops \u00b7 RTX Spark N1X and RTX 4070 (8 GB) \u00b7 "
+        "nvidia/Nemotron-Labs-Cascade-3-30B-A3B")   # the machines, and the model it runs
 
 FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif"  # GitHub's
 SIZE_NAME, SIZE_WHAT, SIZE_RUNS = 32, 22, 17   # GitHub's h1 is 32 px; the rest sits below it
-SIZE_TAG, SPACE_TAG = 13, 1.5                  # the tag: small letter-spaced capitals, as the headings in stats.svg
+SIZE_TAG, SPACE_TAG = 13, 1.5                  # the tag: small letter-spaced capitals, as the headings in stats.py's pictures
 CAP = 0.70                                     # Segoe UI's capital height per size
 TOP = 4                                        # room above the capitals
 GAP_LINES = 26                                 # baseline to baseline
@@ -29,7 +29,7 @@ ROOM = 1.10                                    # wider faces than Segoe UI (San 
 # measureText (headless Edge; it gave Nibbler's old lines 108.7 / 279.2 / 605.2 where PIL's getlength gave 108 / 279 /
 # 615), the last line raised by those 1.6 %. The tag: PIL's getlength plus
 # its letter spacing.
-WIDTH = {NAME: 239.0, WHAT: 283.0, RUNS: 764.0, TAG: 65.5}
+WIDTH = {NAME: 239.0, WHAT: 283.0, RUNS: 758.0, TAG: 65.5}
 
 
 def load_mark():

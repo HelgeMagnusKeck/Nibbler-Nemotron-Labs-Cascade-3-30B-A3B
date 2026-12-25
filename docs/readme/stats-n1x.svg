@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="459" viewBox="0 0 1120 459" role="img" aria-label="Nibbler-Cascade on the RTX SPARK N1X, a laptop chip with unified memory: the whole model is on the GPU. N1X RTX Spark Blackwell GPU, 48 SMs (sm_121a); 128 GB LPDDR5X, shared with Windows; 2,944 experts all of them on the GPU; 256K context about 20 GB of GPU memory. Speeds: 848 tok/s rewriting a file (800 editing one, 819 in a 40K context); 143 tok/s writing new code (166 with the draft model); 301 tok/s eight requests at once (all together, new code; 256 with four); 19,799 tok/s reading an 8K prompt (app's test, --prompt-4bit; 15,981 in cbench, default); 0.19 s to an agent's next answer (app's test: 340 to 1,320 new tokens a step); 0.06 s to the first token (0.50 s after an 8K prompt)">
+<rect width="1120" height="459" rx="14" fill="#111111"/>
+<g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif">
+<text x="24" y="37" font-size="13" font-weight="600" letter-spacing="1.5" fill="#76b900">RTX SPARK N1X<tspan font-weight="400" letter-spacing="0" font-size="14" fill="#9c9c9c" dx="12">a laptop chip with unified memory: the whole model is on the GPU</tspan></text>
+<rect x="24.5" y="50.5" width="255.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="24.0" y="62.0" width="3" height="77.0" fill="#9c9c9c"/>
+<text x="44.0" y="96.0" font-size="30" font-weight="600" fill="#efefef">N1X<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="7">RTX Spark</tspan></text>
+<text x="44.0" y="121.0" font-size="14" fill="#efefef">Blackwell GPU, 48 SMs (sm_121a)</text>
+<text x="44.0" y="139.0" font-size="12" fill="#9c9c9c">and 20 Arm cores, Windows 11 on Arm</text>
+<rect x="296.5" y="50.5" width="255.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="296.0" y="62.0" width="3" height="77.0" fill="#9c9c9c"/>
+<text x="316.0" y="96.0" font-size="30" font-weight="600" fill="#efefef">128<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="7">GB</tspan></text>
+<text x="316.0" y="121.0" font-size="14" fill="#efefef">LPDDR5X, shared with Windows</text>
+<text x="316.0" y="139.0" font-size="12" fill="#9c9c9c">64 GB are the GPU's share, 272 GB/s</text>
+<rect x="568.5" y="50.5" width="255.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="568.0" y="62.0" width="3" height="77.0" fill="#9c9c9c"/>
+<text x="588.0" y="96.0" font-size="30" font-weight="600" fill="#efefef">2,944<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="7">experts</tspan></text>
+<text x="588.0" y="121.0" font-size="14" fill="#efefef">all of them on the GPU</text>
+<text x="588.0" y="139.0" font-size="12" fill="#9c9c9c">none on the cores, none streamed</text>
+<rect x="840.5" y="50.5" width="255.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="840.0" y="62.0" width="3" height="77.0" fill="#9c9c9c"/>
+<text x="860.0" y="96.0" font-size="30" font-weight="600" fill="#efefef">256K<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="7">context</tspan></text>
+<text x="860.0" y="121.0" font-size="14" fill="#efefef">about 20 GB of GPU memory</text>
+<text x="860.0" y="139.0" font-size="12" fill="#9c9c9c">ready in 8 s</text>
+<rect x="24.5" y="167.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="24.0" y="179.0" width="3" height="102.0" fill="#338ced"/>
+<text x="46.0" y="227.0" font-size="44" font-weight="600" fill="#efefef">848<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
+<text x="46.0" y="257.0" font-size="15" fill="#efefef">rewriting a file</text>
+<text x="46.0" y="280.0" font-size="13" fill="#9c9c9c">800 editing one, 819 in a 40K context</text>
+<rect x="387.2" y="167.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="386.7" y="179.0" width="3" height="102.0" fill="#338ced"/>
+<text x="408.7" y="227.0" font-size="44" font-weight="600" fill="#efefef">143<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
+<text x="408.7" y="257.0" font-size="15" fill="#efefef">writing new code</text>
+<text x="408.7" y="280.0" font-size="13" fill="#9c9c9c">166 with the draft model</text>
+<rect x="749.8" y="167.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="749.3" y="179.0" width="3" height="102.0" fill="#338ced"/>
+<text x="771.3" y="227.0" font-size="44" font-weight="600" fill="#efefef">301<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
+<text x="771.3" y="257.0" font-size="15" fill="#efefef">eight requests at once</text>
+<text x="771.3" y="280.0" font-size="13" fill="#9c9c9c">all together, new code; 256 with four</text>
+<rect x="24.5" y="309.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="24.0" y="321.0" width="3" height="102.0" fill="#e76624"/>
+<text x="46.0" y="369.0" font-size="44" font-weight="600" fill="#efefef">19,799<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
+<text x="46.0" y="399.0" font-size="15" fill="#efefef">reading an 8K prompt</text>
+<text x="46.0" y="422.0" font-size="13" fill="#9c9c9c">app's test, --prompt-4bit; 15,981 in cbench, default</text>
+<rect x="387.2" y="309.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="386.7" y="321.0" width="3" height="102.0" fill="#e76624"/>
+<text x="408.7" y="369.0" font-size="44" font-weight="600" fill="#efefef">0.19<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">s</tspan></text>
+<text x="408.7" y="399.0" font-size="15" fill="#efefef">to an agent's next answer</text>
+<text x="408.7" y="422.0" font-size="13" fill="#9c9c9c">app's test: 340 to 1,320 new tokens a step</text>
+<rect x="749.8" y="309.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="749.3" y="321.0" width="3" height="102.0" fill="#e76624"/>
+<text x="771.3" y="369.0" font-size="44" font-weight="600" fill="#efefef">0.06<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">s</tspan></text>
+<text x="771.3" y="399.0" font-size="15" fill="#efefef">to the first token</text>
+<text x="771.3" y="422.0" font-size="13" fill="#9c9c9c">0.50 s after an 8K prompt</text>
+</g>
+</svg>

@@ -1,20 +1,23 @@
 # The Nibbler app's benchmark without the app: the same tests (Nibbler-App src/server/Benchmark.cpp: the 15 writing
 # tests, the 6 prose tests, the 10 files with line numbers, prefill at the 10 context steps 4K-1M, the 4 time to first
-# token tests, the agent's 5 turns, 1/2/4/8 at once), the same request bodies, and the same figures: the server's own
+# token tests, the agent's 5 turns, 1/2/4/8 at once, or with --atonce the counts the app offers a server that takes
+# more, such as 1,2,4,8,16,32 at 32 requests at once; atonce sends the C# new code request n times, atonce-distinct n
+# different coding requests at the same counts, request i the app's task i (atOnceTasks, a line each), as the app's
+# "n at once, different requests"), the same request bodies, and the same figures: the server's own
 # timings where it sends them (llama-server, Basalt, Nibbler), else tokens from usage over the time from the first text
 # chunk to the last (TensorFold), less the first chunk's share. The requests sent at the same moment have seeds of their
 # own, 42, 43, 44, ... in the order sent. The time to first token runs from the request sent to its first text chunk
 # (thinking, answer or tool call), else to the first timings of a written token. Tests run one after another with a
 # pause between. The sample texts are read from the app's src/server/BenchmarkSamples.cpp and BenchmarkAgent.cpp by
-# name (cpp, csharp, javascript, proseSource, agent...), so a sample the app adds does not break this script; --list
-# checks the test names and the agent's constants against the app's Benchmark.cpp and sends nothing.
+# name (cpp, csharp, javascript, proseSource, atOnceTasks, agent...), so a sample the app adds does not break this
+# script; --list checks the test names and the agent's constants against the app's Benchmark.cpp and sends nothing.
 # Usage: python -I tools\appbench.py <Nibbler-App folder> <port> <out.json>
-#        [groups: write,prose,numbered,read,ttft,agent,atonce] [pause s]
-#        [read steps in K, default 4,8,16,32,64,128,192,256,512,1024]
+#        [groups: write,prose,numbered,read,ttft,agent,atonce,atonce-distinct] [pause s]
+#        [read steps in K, default 4,8,16,32,64,128,192,256,512,1024] [--atonce 1,2,4,8,16,32]
 #        python -I tools\appbench.py <Nibbler-App folder> --list
 import argparse, json, re, sys, time, random, threading, urllib.request
 
-GROUPS = ("write", "prose", "numbered", "read", "ttft", "agent", "atonce")
+GROUPS = ("write", "prose", "numbered", "read", "ttft", "agent", "atonce", "atonce-distinct")
 ap = argparse.ArgumentParser(description="The Nibbler app's benchmark tests, sent by a script (see the file's head).")
 ap.add_argument("app", help="the Nibbler-App folder (its src/server/BenchmarkSamples.cpp, BenchmarkAgent.cpp and "
                 "Benchmark.cpp)")
@@ -25,11 +28,20 @@ ap.add_argument("groups", nargs="?", default=",".join(GROUPS),
 ap.add_argument("pause", nargs="?", type=float, default=5.0, help="seconds between tests (default 5; reads 30 at least)")
 ap.add_argument("steps", nargs="?", default="4,8,16,32,64,128,192,256,512,1024",
                 help="the read steps in K, joined with commas")
+ap.add_argument("--atonce", default="1,2,4,8",
+                help="the counts of requests sent at once, joined with commas (default 1,2,4,8, the app's with 8 "
+                "requests at once; it offers 16 and 32 too where the server takes 32: start that server with 32 slots)")
 ap.add_argument("--list", action="store_true",
                 help="print the tests and their prompt sizes, check the names against the app's, send nothing")
 args = ap.parse_args()
 if not args.list and (args.port is None or args.out is None):
     ap.error("a port and an output file are needed (or --list)")
+try:
+    AT_ONCE = [int(x) for x in args.atonce.split(",") if x.strip()]
+except ValueError:
+    AT_ONCE = []
+if not AT_ONCE or any(n < 1 or n > 32 for n in AT_ONCE):
+    ap.error("--atonce: counts from 1 to 32, joined with commas")
 app, port, out, pause = args.app, args.port, args.out, args.pause
 groups = [g.strip() for g in args.groups.split(",") if g.strip()]
 unknown = [g for g in groups if g not in GROUPS]
@@ -44,11 +56,23 @@ for source in ("BenchmarkSamples.cpp", "BenchmarkAgent.cpp"):
                     re.findall(r'const char\*\s+(\w+)\s*\(\s*\)\s*\{\s*return\s+R"sample\((.*?)\)sample"', text, re.S)})
 AGENT_TEXTS = ("agentInstructions", "agentConventions", "agentPractice", "agentDetails", "agentProject",
                "agentSearchNote", "agentTestFile", "agentTools", "agentTask", "agentEditDone", "agentBuildFailed", "agentTestsPassed")
-missing = [n for n in ("cpp", "csharp", "javascript", "proseSource") + AGENT_TEXTS if n not in samples]
+needed = ("cpp", "csharp", "javascript", "proseSource") + AGENT_TEXTS
+if "atonce-distinct" in groups and "atOnceTasks" not in samples and args.groups == ",".join(GROUPS):
+    # Only by default: an app from before its different requests has no atOnceTasks.
+    print("appbench: %s has no atOnceTasks yet, atonce-distinct left out" % app, file=sys.stderr)
+    groups.remove("atonce-distinct")
+if "atonce-distinct" in groups:
+    needed += ("atOnceTasks",)
+missing = [n for n in needed if n not in samples]
 if missing:
     sys.exit("appbench: %s/src/server has no sample %s (it has: %s)"
              % (app, ", ".join(missing), ", ".join(samples) or "none"))
 cpp, cs, js, prose_source = samples["cpp"], samples["csharp"], samples["javascript"], samples["proseSource"]
+# The tests at once with different requests (the app's "n at once, different requests"): its coding tasks, a line
+# each; request i of n sends task i.
+at_once_tasks = [line for line in samples.get("atOnceTasks", "").split("\n") if line.strip()]
+if "atonce-distinct" in groups and len(at_once_tasks) < max(AT_ONCE):
+    sys.exit("appbench: the app's atOnceTasks has %d tasks, --atonce asks for %d" % (len(at_once_tasks), max(AT_ONCE)))
 
 def fenced(lang, code): return "```" + lang + "\n" + code + "\n```\n\n"
 
@@ -292,11 +316,12 @@ def send_all(bodies):
     for t in th: t.join()
     return [r[0] for r in res]
 
-def run(name, max_tokens, prompt, think=False, n=1, reading=False):
+def run(name, max_tokens, prompt, think=False, n=1, reading=False, prompts=None):
     t0 = time.perf_counter()
-    # Each request at a seed of its own: 42, 43, 44, ... in the order sent.
-    res = send_all([chat_body([{"role": "user", "content": ("Run %s.\n\n" % mark() + prompt) if reading else prompt}],
-                              max_tokens, 42 + i, False, think) for i in range(n)])
+    # Each request at a seed of its own: 42, 43, 44, ... in the order sent; with `prompts`, request i sends prompts[i].
+    own = [prompts[i] if prompts else prompt for i in range(n)]
+    res = send_all([chat_body([{"role": "user", "content": ("Run %s.\n\n" % mark() + p) if reading else p}],
+                              max_tokens, 42 + i, False, think) for i, p in enumerate(own)])
     secs = time.perf_counter() - t0
     for r in res: r.pop("answer", None)
     ok = [r for r in res if r.get("tokens") is not None]
@@ -307,7 +332,7 @@ def run(name, max_tokens, prompt, think=False, n=1, reading=False):
         rec["tokens"] = sum(r["tokens"] for r in ok)
         drafted = sum(r.get("drafted") or 0 for r in ok)
         if drafted: rec["accepted"] = sum(r.get("accepted") or 0 for r in ok) / drafted
-        if n > 1 or name.endswith("at once"): rec["together"] = rec["tokens"] / secs
+        if n > 1 or " at once" in name: rec["together"] = rec["tokens"] / secs
     errs = [r["error"] for r in res if r["error"]]
     if errs: rec["errors"] = errs
     fig = rec.get("together") if "together" in rec else rec.get("read") if reading else rec.get("write")
@@ -403,8 +428,20 @@ if args.list:
         chars = (sum(len(m["content"] or "") + sum(len(c["function"]["arguments"]) for c in m.get("tool_calls", []))
                      for m in b["messages"]) + len(json.dumps(agent_tools)))
         print("agent    %-24s max %5d  prompt %6d chars, %d messages" % (name, AGENT_MAX_TOKENS[i], chars, len(b["messages"])))
-    for n in (1, 2, 4, 8): print("atonce   %-24s max %5d  prompt %6d chars" % ("%d at once" % n, 1536, len(cs_new)))
+    for n in AT_ONCE: print("atonce   %-24s max %5d  prompt %6d chars" % ("%d at once" % n, 1536, len(cs_new)))
+    for n in AT_ONCE if at_once_tasks else []: print("atonce-distinct %-30s max %5d  prompts %4d-%d chars" % (
+        "%d at once, different requests" % n, 1536, min(len(p) for p in at_once_tasks[:n]),
+        max(len(p) for p in at_once_tasks[:n])))
     ok = True
+    # The app's names of the tests at once, and its 32 different tasks.
+    for form in ('"%d at once"',) + (('"%d at once, different requests"',) if "atonce-distinct" in groups else ()):
+        if form not in bench:
+            ok = False
+            print("DIFFERENT atonce: the app's Benchmark.cpp has no test %s" % form)
+    if "atonce-distinct" in groups and (len(at_once_tasks) != 32 or len(set(at_once_tasks)) != 32):
+        ok = False
+        print("DIFFERENT atonce-distinct: the app's atOnceTasks has %d tasks, %d different, not 32"
+              % (len(at_once_tasks), len(set(at_once_tasks))))
     for what, mine, theirs in (("writing", [x[0] for x in W], app_write), ("prose", [x[0] for x in P], app_prose),
                                ("numbered", [x[0] for x in N], app_numbered), ("ttft", [x[0] for x in F], app_ttft),
                                ("agent", AGENT_STEPS, app_agent), ("agent max_tokens", AGENT_MAX_TOKENS, app_limits),
@@ -447,8 +484,12 @@ if "agent" in groups:
     print("agent session: %.1f s%s" % (sum(r["seconds"] for r in agent), ", first token of the later steps %.0f ms "
           "on average" % (sum(later) / len(later)) if later else ""))
 if "atonce" in groups:
-    for n in (1, 2, 4, 8):
+    for n in AT_ONCE:
         results.append(run("%d at once" % n, 1536, cs_new, n=n)); save(); time.sleep(pause)
+if "atonce-distinct" in groups:
+    for n in AT_ONCE:
+        results.append(run("%d at once, different requests" % n, 1536, None, n=n, prompts=at_once_tasks[:n]))
+        save(); time.sleep(pause)
 for what, tests in (("writing", W), ("prose", P), ("numbered", N)):
     v = [r["write"] for r in results if r["name"] in {x[0] for x in tests} and r.get("write")]
     if v: print("mean of %d %s speeds: %.1f" % (len(v), what, sum(v) / len(v)))
