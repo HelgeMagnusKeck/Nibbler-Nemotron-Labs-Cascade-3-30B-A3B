@@ -1,28 +1,29 @@
 #!/bin/bash
-# package.sh - makes the Linux release for the DGX Spark: a staging folder and Nibbler-<version>-linux-arm64.tar.gz
-# with bin/nibbler from a build, the installer (install.sh, uninstall.sh, models.json), the start and stop scripts,
-# spark-check.py (the first-run check, docs/linux-spark-tests.md),
-# the licenses, INSTALL.txt, package.json and SHA256SUMS. It refuses a program that needs a shared library which is
-# neither the base system's nor the GPU driver's (readelf, ldd), runs it once with --fake (no GPU) and stops it with
-# SIGTERM, and refuses to make the archive when the program or a text file holds a private string. It builds nothing.
-# The Linux twin of package.ps1.
+# package.sh - makes the Linux release of Nibbler for Nemotron Cascade-3: a staging folder and
+# Nibbler-Cascade-<version>-linux-arm64.tar.gz (the DGX Spark) or -linux-x64.tar.gz (the laptop with the RTX 4070),
+# after the processor of the program it packs. In it: bin/nibbler from a build, the start and stop scripts,
+# INSTALL.txt (installer/cascade/linux), the licenses, package.json and SHA256SUMS; no model file. It refuses a
+# program that needs a shared library which is neither the base system's nor the GPU driver's (readelf, ldd), asks it
+# for --help, runs it once with --fake (no GPU) and stops it with SIGTERM, and refuses to make the archive when the
+# program or a text file holds a private string. It builds nothing. The Linux twin of package.ps1.
 #   tools/release/package.sh                     the build relbuild (tools/release/build-release.sh), into
 #                                                <build root>/release
-#   tools/release/package.sh --build srve --version 0.4.12 --out ~/release
-#   --tokenizer-dir <folder>   the checkpoint folder for the smoke test (the fake engine reads tiktoken.model);
-#                              default: NIBBLER_MODEL_DIR, else NIBBLER_MODELS/qwen4-nvfp4
+#   tools/release/package.sh --build srve --version 0.4.13 --out ~/release
+#   --commit <hash>            for package.json, when the sources are a copy without git
+#   --tokenizer-dir <folder>   the model's folder for the smoke test (the fake engine reads tokenizer.json);
+#                              default: NIBBLER_MODEL_DIR
 #   --smoke-port 8089          the smoke test's port;  --no-smoke: no smoke test;  --no-tar: stage only
 #   --allow-private-exe        package a development build anyway (only for tests: it names this machine's folders)
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-build=relbuild version='' out='' tokenizer_dir='' smoke_port=8089 smoke=1 tar=1 allow_private=0
+build=relbuild version='' out='' commit='' tokenizer_dir='' smoke_port=8089 smoke=1 tar=1 allow_private=0
 while [ $# -gt 0 ]; do
     case $1 in
-        --build | --version | --out | --tokenizer-dir | --smoke-port)
+        --build | --version | --out | --commit | --tokenizer-dir | --smoke-port)
             if [ $# -lt 2 ]; then echo "package.sh: $1 needs a value" >&2; exit 2; fi
             case $1 in
-                --build) build=$2 ;; --version) version=$2 ;; --out) out=$2 ;;
+                --build) build=$2 ;; --version) version=$2 ;; --out) out=$2 ;; --commit) commit=$2 ;;
                 --tokenizer-dir) tokenizer_dir=$2 ;; --smoke-port) smoke_port=$2 ;;
             esac
             shift 2 ;;
@@ -53,7 +54,13 @@ if [ -z "$version" ]; then
 fi
 [ -n "$version" ] || fail 'No version: src/server/server.h has no kVersion (--version).'
 out=${out:-$build_root/release}
-name=Nibbler-$version-linux-arm64
+command -v readelf > /dev/null 2>&1 || fail 'readelf not found (binutils): the program cannot be checked.'
+case $(readelf -h "$exe" 2> /dev/null | sed -n 's/^ *Machine: *//p') in
+    AArch64) arch=arm64 loader=ld-linux-aarch64 ;;
+    *X86-64) arch=x64 loader=ld-linux-x86-64 ;;
+    *) fail "$exe is not a program for aarch64 or x86_64." ;;
+esac
+name=Nibbler-Cascade-$version-linux-$arch
 stage=$out/$name
 archive=$stage.tar.gz
 say "Packaging $exe as $name"
@@ -131,38 +138,31 @@ rm -rf -- "$stage" "$archive"
 mkdir -p -- "$stage/bin"
 cp -- "$exe" "$stage/bin/nibbler"
 chmod 755 "$stage/bin/nibbler"
-# repository path -> mode; every one goes to the top of the package under its own name. Plain ASCII with LF line ends.
-payload=(installer/linux/install.sh:755 installer/linux/uninstall.sh:755 installer/linux/start-nibbler.sh:755
-         installer/linux/stop-nibbler.sh:755 installer/linux/spark-check.py:755 installer/linux/INSTALL.txt:644
-         installer/models.json:644
-         installer/THIRD-PARTY-NOTICES.md:644 LICENSE:644)
+# repository path:mode:name in the package. Plain ASCII with LF line ends.
+payload=(installer/cascade/linux/start-nibbler.sh:755:start-nibbler.sh
+         installer/cascade/linux/stop-nibbler.sh:755:stop-nibbler.sh
+         "installer/cascade/linux/INSTALL-$arch.txt:644:INSTALL.txt"
+         installer/THIRD-PARTY-NOTICES.md:644:THIRD-PARTY-NOTICES.md LICENSE:644:LICENSE)
 for entry in "${payload[@]}"; do
-    from=$root/${entry%:*}
-    to=$stage/$(basename "$from")
-    [ -f "$from" ] || fail "Missing $from"
-    if LC_ALL=C grep -q '[^[:print:][:space:]]' "$from"; then fail "${entry%:*} is not plain ASCII."; fi
-    sed 's/\r$//' "$from" > "$to"
-    chmod "${entry#*:}" "$to"
+    IFS=: read -r from mode to <<< "$entry"
+    [ -f "$root/$from" ] || fail "Missing $from"
+    if LC_ALL=C grep -q '[^[:print:][:space:]]' "$root/$from"; then fail "$from is not plain ASCII."; fi
+    sed 's/\r$//' "$root/$from" > "$stage/$to"
+    chmod "$mode" "$stage/$to"
 done
 # The modes must hold: a folder on a Windows drive (WSL's /mnt/c) keeps none, and the scripts would not run
-if [ "$(stat -c %a "$stage/install.sh")" != 755 ] || [ "$(stat -c %a "$stage/LICENSE")" != 644 ]; then
+if [ "$(stat -c %a "$stage/start-nibbler.sh")" != 755 ] || [ "$(stat -c %a "$stage/LICENSE")" != 644 ]; then
     fail "$out does not keep file modes (a Windows drive?): give --out a folder on a Linux file system."
-fi
-# A side file that models.json marks "bundled" would have to be in the package; none is since 0.1.1
-if grep -q '"source"[[:space:]]*:[[:space:]]*"bundled"' "$root/installer/models.json"; then
-    fail 'installer/models.json marks a file "bundled": package.sh puts no model file into the archive.'
 fi
 
 # ---- The program's shared libraries ---------------------------------------------------------------------------------
 # What nibbler names itself (readelf -d, NEEDED) must be one of:
 # - glibc's own libraries and the loader: the base system;
-# - libcurl.so.4: the system's (install.sh checks that it and what it pulls in are there);
-# - libcuda.so.1: the NVIDIA driver's (install.sh checks for the driver).
+# - libcurl.so.4: the system's (start-nibbler.sh says how to install it when it is missing);
+# - libcuda.so.1: the NVIDIA driver's (the server says so when there is none).
 # Anything else stops the package: nibbler would not start on another machine. The C++ runtime and CUDA's own runtime
 # are linked in (the root CMakeLists.txt), so libstdc++ or a libcudart here means a build that is not a release's.
-allowed_libs='^(libc\.so\.6|libm\.so\.6|libdl\.so\.2|libpthread\.so\.0|librt\.so\.1|libresolv\.so\.2|libutil\.so\.1|ld-linux-aarch64\.so\.1|libcurl\.so\.4|libcuda\.so\.1)$'
-command -v readelf > /dev/null 2>&1 || fail 'readelf not found (binutils): the libraries nibbler needs cannot be checked.'
-readelf -h "$exe" 2> /dev/null | grep -q 'Machine:.*AArch64' || fail "$exe is not a program for aarch64."
+allowed_libs='^(libc\.so\.6|libm\.so\.6|libdl\.so\.2|libpthread\.so\.0|librt\.so\.1|libresolv\.so\.2|libutil\.so\.1|'"$loader"'\.so\.[12]|libcurl\.so\.4|libcuda\.so\.1)$'
 needed=$(readelf -d "$exe" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
 say "  nibbler needs: $(echo $needed | sed 's/ /, /g')"
 lacking=$(printf '%s\n' "$needed" | grep -Ev "$allowed_libs" || true)
@@ -175,10 +175,10 @@ fi
 if ldd "$exe" 2>&1 | grep -q 'not found'; then
     fail "  a library nibbler needs is not on this machine: $(ldd "$exe" 2>&1 | grep 'not found' | tr -s ' \t\n' ' ')"
 fi
-# The newest glibc a symbol of nibbler asks for: install.sh checks the machine has it (package.json's glibc)
+# The newest glibc a symbol of nibbler asks for (package.json's glibc)
 glibc=$(readelf -V "$exe" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -n 1)
 say "  needs glibc $glibc or newer"
-# The CUDA version it was built with, from the toolkit the build used: install.sh checks the driver knows it
+# The CUDA version it was built with, from the toolkit the build used
 cuda=''
 nvcc=$(sed -n 's/^CMAKE_CUDA_COMPILER:[A-Z]*=//p' "$bd/CMakeCache.txt" 2> /dev/null | head -n 1)
 if [ -n "$nvcc" ] && [ -x "$nvcc" ]; then
@@ -198,8 +198,8 @@ else
     say '  no private strings in nibbler'
 fi
 
-# ---- package.json: what install.sh reads ----------------------------------------------------------------------------
-commit=$(git -C "$root" rev-parse --short HEAD 2> /dev/null || true)
+# ---- package.json ----------------------------------------------------------------------------------------------------
+[ -n "$commit" ] || commit=$(git -C "$root" rev-parse --short HEAD 2> /dev/null || true)
 # A work tree made by Git for Windows (git worktree add) has a .git file that names its repository by a Windows path
 # ("gitdir: C:/..."), which git under WSL cannot follow: the path is mapped to /mnt/c/... and given as --git-dir.
 if [ -z "$commit" ] && [ -f "$root/.git" ]; then
@@ -213,7 +213,7 @@ fi
 [ -n "$commit" ] || say '  note: git gives no commit for this tree; package.json says none'
 cat > "$stage/package.json" <<EOF
 {
-  "name": "Nibbler",
+  "name": "Nibbler for Nemotron Cascade-3",
   "version": "$version",
   "commit": "$commit",
   "build": "$(basename "$bd")",
@@ -224,14 +224,15 @@ cat > "$stage/package.json" <<EOF
 EOF
 chmod 644 "$stage/package.json"
 
-# ---- Smoke test: the packaged program with the fake engine (no GPU), /health, then its own way to stop ---------------
+# ---- Smoke test: --help names Cascade-3 and the version; then the fake engine (no GPU), /health, its own way to stop --
 if [ "$smoke" = 1 ]; then
-    if [ -z "$tokenizer_dir" ]; then
-        if [ -n "${NIBBLER_MODEL_DIR:-}" ]; then tokenizer_dir=$NIBBLER_MODEL_DIR
-        elif [ -n "${NIBBLER_MODELS:-}" ]; then tokenizer_dir=$NIBBLER_MODELS/qwen4-nvfp4; fi
+    help=$("$stage/bin/nibbler" --help 2>&1 || true)
+    if [[ $help != *"nibbler $version - "* || $help != *Cascade-3* ]]; then
+        fail "Smoke test: nibbler --help does not name version $version and Cascade-3 (it says: ${help%%$'\n'*})."
     fi
-    if [ -z "$tokenizer_dir" ] || [ ! -f "$tokenizer_dir/tiktoken.model" ]; then
-        fail "Smoke test: no tiktoken.model in '${tokenizer_dir}' (--tokenizer-dir, NIBBLER_MODEL_DIR, or --no-smoke)."
+    tokenizer_dir=${tokenizer_dir:-${NIBBLER_MODEL_DIR:-}}
+    if [ -z "$tokenizer_dir" ] || [ ! -f "$tokenizer_dir/tokenizer.json" ]; then
+        fail "Smoke test: no tokenizer.json in '${tokenizer_dir}' (--tokenizer-dir, NIBBLER_MODEL_DIR, or --no-smoke)."
     fi
     if curl -s -m 2 -o /dev/null "http://127.0.0.1:$smoke_port/health"; then fail "Smoke test: port $smoke_port is in use (--smoke-port)."; fi
     log=$(mktemp)
@@ -248,7 +249,7 @@ if [ "$smoke" = 1 ]; then
         rm -f -- "$log"
         fail 'Smoke test: nibbler --fake did not answer /health within 10 s.'
     fi
-    # SIGTERM is how stop-nibbler.sh and the service stop it: it must end by itself, with exit code 0
+    # SIGTERM is how stop-nibbler.sh stops it: it must end by itself, with exit code 0
     kill -TERM "$pid"
     code=0
     ( sleep 10; kill -KILL "$pid" 2> /dev/null ) &

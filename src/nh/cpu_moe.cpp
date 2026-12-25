@@ -7,15 +7,22 @@
 #include "src/nh/cpu_moe.h"
 
 #include <immintrin.h>
+#ifdef _WIN32
 #include <windows.h>
 
 #pragma comment(lib, "synchronization.lib")   // WaitOnAddress
+#else
+#include "src/sys/linux.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
 #include <format>
 #include <cmath>
 #include <cstring>
+#ifndef _WIN32
+#include <cstdlib>
+#endif
 
 #ifdef _MSC_VER
 #pragma warning(disable : 4324)   // structures padded to their cache-line alignment: wanted
@@ -214,6 +221,7 @@ void gemvP_any(const int8_t* w8, const float* sf, int ng, int kb, float gscale, 
 
 // ------------------------------------------------------------------------------------------------ threads
 
+#ifdef _WIN32
 struct Cpu { WORD group; int index; int eff; int smt; };
 
 std::vector<Cpu> logical_cpus() {
@@ -242,6 +250,70 @@ void pin(const Cpu& c) {
     SetThreadGroupAffinity(GetCurrentThread(), &a, nullptr);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 }
+#else
+struct Cpu { int index; int eff; int smt; };   // eff 1: a P-core (or a CPU with one kind of core), 0: an E-core
+
+// A CPU list of /sys ("0-11,16"), empty when the file is not there.
+std::vector<int> cpu_list(const std::string& path) {
+    std::vector<int> out;
+    std::FILE* f = std::fopen(path.c_str(), "re");
+    if (!f) return out;
+    int a = 0;
+    while (std::fscanf(f, "%d", &a) == 1) {
+        int b = a, sep = std::fgetc(f);
+        if (sep == '-') {
+            if (std::fscanf(f, "%d", &b) != 1) break;
+            sep = std::fgetc(f);
+        }
+        for (int c = a; c <= b && c < CPU_SETSIZE; ++c) out.push_back(c);
+        if (sep != ',') break;
+    }
+    std::fclose(f);
+    return out;
+}
+
+// The CPUs this process may run on (taskset and containers narrow them). /sys/devices/cpu_atom is there only on an Intel
+// CPU with two kinds of cores and lists the E-cores; the first of a core's hardware threads is smt 0.
+// A virtual machine (WSL) shows cores of one kind, two threads each, whatever the machine has, and Windows places the
+// virtual CPUs on real cores itself: P-cores first, then E-cores, the second threads last. So there the count is what
+// matters, and what the machine's own layout would give is about 7 of 10 CPUs (6 P-cores and 8 E-cores: 14 of 20). They
+// are handed out as smt 0, the rest as smt 1. NIBBLER_CORE_THREADS=<n> sets the count, anywhere.
+std::vector<Cpu> logical_cpus() {
+    cpu_set_t may;
+    CPU_ZERO(&may);
+    if (sched_getaffinity(0, sizeof may, &may) != 0) CPU_SET(0, &may);
+    const std::vector<int> atom = cpu_list("/sys/devices/cpu_atom/cpus");
+    std::vector<Cpu> out;
+    for (int c = 0; c < CPU_SETSIZE; ++c) {
+        if (!CPU_ISSET(c, &may)) continue;
+        int smt = 0;
+        for (const int s : cpu_list(std::format("/sys/devices/system/cpu/cpu{}/topology/thread_siblings_list", c)))
+            smt += s < c && CPU_ISSET(s, &may);
+        out.push_back({c, std::find(atom.begin(), atom.end(), c) == atom.end() ? 1 : 0, smt});
+    }
+    int n = atom.empty() && sys::under_wsl() ? std::max(1, static_cast<int>(out.size()) * 7 / 10) : 0;
+    if (const char* v = std::getenv("NIBBLER_CORE_THREADS"); v && std::atoi(v) > 0) n = std::atoi(v);
+    if (n > 0) {   // the first n: P-cores, E-cores, then second threads
+        std::stable_sort(out.begin(), out.end(), [](const Cpu& a, const Cpu& b) { return a.smt != b.smt ? a.smt < b.smt : a.eff > b.eff; });
+        if (static_cast<int>(out.size()) > n) out.resize(static_cast<size_t>(n));
+        for (Cpu& c : out) c.smt = 0;
+    }
+    return out;
+}
+
+// The affinity is hard: a pool thread never runs elsewhere. Items are claimed one by one, so a thread that has to share
+// its core holds up nothing but the item it has.
+void pin(const Cpu& c) {
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(c.index, &one);
+    (void)sched_setaffinity(0, sizeof one, &one);
+    sys::raise_thread();
+}
+
+// _aligned_malloc and _aligned_free of the Windows side (aligned_alloc wants a multiple of the alignment)
+void* aligned_room(size_t bytes) { return std::aligned_alloc(64, (bytes + 63) & ~size_t(63)); }
+#endif
 
 constexpr int kUpChunk = 8;                       // row groups per work item (64 rows)
 constexpr int kUpItems = kInter / 8 / kUpChunk;   // 29 per expert
@@ -317,7 +389,11 @@ struct CpuMoe::Impl {
     // through is done by the threads awake (items are claimed, nobody waits for all threads).
     void park(uint32_t gen) {
         while (wake_gen.load(std::memory_order_acquire) == gen && !quit.load(std::memory_order_relaxed))
+#ifdef _WIN32
             WaitOnAddress(&wake_gen, &gen, sizeof gen, INFINITE);
+#else
+            sys::wait_on_word(&wake_gen, gen);
+#endif
     }
     // The leader also looks at the job word every time-out: a job can come long after the host's wake() (the GPU
     // still busy, or slow out of its idle clocks: the server's first request hung there, 2026-12-22). Finding one, it
@@ -326,10 +402,18 @@ struct CpuMoe::Impl {
         while (wake_gen.load(std::memory_order_acquire) == gen && !quit.load(std::memory_order_relaxed)) {
             if (job->seq != last_job) {
                 wake_gen.fetch_add(1, std::memory_order_acq_rel);
+#ifdef _WIN32
                 WakeByAddressAll(&wake_gen);
+#else
+                sys::wake_all(&wake_gen);
+#endif
                 return;
             }
+#ifdef _WIN32
             WaitOnAddress(&wake_gen, &gen, sizeof gen, 2);
+#else
+            sys::wait_on_word(&wake_gen, gen, 2);
+#endif
         }
     }
     // A spin loop's idle clock: due once kParkMs passed with no work and no wake() (the clock is read every 4096
@@ -494,8 +578,13 @@ struct CpuMoe::Impl {
     std::vector<int8_t*> scr_w;
     std::vector<float*> scr_s;
     ~Impl() {
+#ifdef _WIN32
         for (int8_t* p : scr_w) _aligned_free(p);
         for (float* p : scr_s) _aligned_free(p);
+#else
+        for (int8_t* p : scr_w) std::free(p);
+        for (float* p : scr_s) std::free(p);
+#endif
     }
     // This thread's unpack room when an expert with `rows` rows pays for unpacking, else null.
     int8_t* scratch(int rows) const {
@@ -640,8 +729,13 @@ CpuMoe::CpuMoe(const CpuExperts* experts, MoeJob* job, MoeDone* done, CpuMoeOpti
     // scratch slots: the leader 0, the workers 1..
     for (const Cpu& c : use) {
         const bool p = c.eff == max_eff;
+#ifdef _WIN32
         im->scr_w.push_back(p ? static_cast<int8_t*>(_aligned_malloc(Impl::kScrW, 64)) : nullptr);
         im->scr_s.push_back(p ? static_cast<float*>(_aligned_malloc(Impl::kScrS * sizeof(float), 64)) : nullptr);
+#else
+        im->scr_w.push_back(p ? static_cast<int8_t*>(aligned_room(Impl::kScrW)) : nullptr);
+        im->scr_s.push_back(p ? static_cast<float*>(aligned_room(Impl::kScrS * sizeof(float))) : nullptr);
+#endif
     }
     for (size_t t = 1; t < use.size(); ++t)
         im->th.emplace_back([im, c = use[t], t] {
@@ -760,7 +854,11 @@ std::string CpuMoe::rows_report() const {
 
 void CpuMoe::wake() {
     impl_->wake_gen.fetch_add(1, std::memory_order_acq_rel);
+#ifdef _WIN32
     WakeByAddressAll(&impl_->wake_gen);
+#else
+    sys::wake_all(&impl_->wake_gen);
+#endif
 }
 double CpuMoe::busy_seconds() const { return impl_->busy.load(std::memory_order_relaxed); }
 

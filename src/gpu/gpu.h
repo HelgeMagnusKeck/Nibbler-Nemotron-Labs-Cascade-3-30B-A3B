@@ -66,6 +66,12 @@ Result<DriverVersions> check_driver();
 // SSH) loads in 48 s instead of 10 (2026-12-25).
 Result<void> start_laptop();
 #endif
+#ifndef _WIN32
+// The Cascade fork's start on Linux, on either machine: check_driver(), then the GPU this build's kernels are for (compute
+// capability 12.1 on aarch64, 8.9 on x86_64) and there the CPU's instructions, each with a sentence that says what is
+// missing. Creates no context.
+Result<void> check_machine();
+#endif
 
 // Call once, first, before any other CUDA call of the process (check_driver() may come before it). Fails unless the
 // device is the N1X this engine is built for (compute capability 12.1, integrated, can map host memory).

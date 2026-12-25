@@ -3,7 +3,11 @@
 // pass, and the bookkeeping of which positions the rings hold.
 #include "src/nh/dflash/dflash.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "src/sys/linux.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -48,6 +52,7 @@ void parallel(int n, const std::function<void(int)>& fn) {
     for (auto& t : th) t.join();
 }
 
+#ifdef _WIN32
 struct MappedFile {
     HANDLE file = INVALID_HANDLE_VALUE, map = nullptr;
     const uint8_t* base = nullptr;
@@ -64,6 +69,9 @@ struct MappedFile {
         return base != nullptr;
     }
 };
+#else
+using sys::MappedFile;
+#endif
 
 }  // namespace
 

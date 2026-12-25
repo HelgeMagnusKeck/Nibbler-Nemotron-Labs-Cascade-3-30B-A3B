@@ -10,11 +10,11 @@
 # 5.1 and pwsh 7.
 #   package.ps1                              build\relbuild (tools\release\build-release.ps1), else the newest
 #                                            build under build\ (refused: it names this machine), into build\release
-#   package.ps1 -Build relcascade -Version 0.4.12 -Out D:\release
+#   package.ps1 -Build relcascade -Version 0.4.13 -Out D:\release
 #   package.ps1 -CudaBin <folder>            where the CUDA DLLs come from when the build has no CMakeCache.txt
 param(
     [string]$Build = '',            # a folder under build\ or a path; empty: the newest build with bin\nibbler.exe
-    [string]$Version = '0.4.12',     # the server's kVersion (src/server/server.h): keep the two equal
+    [string]$Version = '0.4.13',     # the server's kVersion (src/server/server.h): keep the two equal
     [string]$Out = '',              # empty: build\release
     [string]$CudaBin = '',          # empty: bin\<arm64 or x64> of the toolkit in the build's CMakeCache.txt (CMAKE_CUDA_COMPILER)
     [switch]$NoSmoke,

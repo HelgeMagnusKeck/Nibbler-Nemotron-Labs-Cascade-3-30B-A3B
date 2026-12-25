@@ -1,0 +1,51 @@
+Nibbler for Nemotron Cascade-3 - a server for Nemotron-Labs-Cascade-3-30B-A3B on an RTX 4070 laptop with 8 GB (preview)
+=======================================================================================================================
+https://github.com/HelgeMagnusKeck/Nibbler-Nemotron-Labs-Cascade-3-30B-A3B
+
+This package is for Linux on x64 laptops with an RTX 4070 Laptop GPU (8 GB) and an Intel CPU. The model is larger than
+the GPU's memory, so a part of it runs on the CPU's cores. It was tested on one such laptop, with an Intel i7-13800H
+and 64 GB of memory, in Ubuntu 24.04 under Windows (WSL 2). It has not run on a laptop that starts Linux itself. A
+report from one is welcome, good or bad.
+
+What it needs
+  - An NVIDIA GeForce RTX 4070 Laptop GPU with 8 GB. Other RTX 40 GPUs have not been tried; every other GPU is refused.
+  - A CPU with AVX2 and AVX-VNNI: an Intel Core of the 12th generation or newer, for example
+  - Ubuntu 24.04, or another Linux with glibc 2.38 or newer, and libcurl (sudo apt install libcurl4t64)
+  - NVIDIA driver 580 or newer (nvidia-smi says which one is there)
+  - About 13 GB of system memory for the server, which stays reserved while it runs
+  - The model, Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4 from Hugging Face (5 safetensors shards, 21 GB, with
+    config.json and tokenizer.json). It is not part of this package and keeps its own license, which is on its Hugging
+    Face page.
+
+Start it
+  1. Unpack: tar xzf Nibbler-Cascade-<version>-linux-x64.tar.gz, then cd into the folder.
+  2. Download the model's files into a folder of your own, for example ~/models/cascade-3. They are read there and
+     not copied.
+  3. Close programs that use the GPU: every 5.6 MB of its memory that is free holds one more part of the model.
+  4. ./start-nibbler.sh --model-dir ~/models/cascade-3
+
+     The server answers on http://127.0.0.1:8086 with the OpenAI and Anthropic APIs, model id
+     nemotron-cascade-3-30b-a3b-nibbler. Ctrl+C stops it. With --background it goes on when the terminal closes:
+     ./stop-nibbler.sh ends it then.
+  --plan      prints what a start would take of the memory, as one line of JSON, and starts nothing.
+  --ctx N     the context in tokens: 65536 by default, up to 262144. A larger one takes GPU memory from the model and
+              writes slower.
+  --host 0.0.0.0 --api-key <key> lets other machines on your network use it.
+  bin/nibbler --help lists every option. The server answers one request at a time, further ones wait. It reads text
+  only: requests with pictures get an error.
+
+The part on the CPU's cores
+  - The server takes one thread for each core (6 performance and 8 efficiency cores on the i7-13800H) and keeps them to
+    their cores. NIBBLER_CORE_THREADS=<n> before the command sets another number.
+  - The threads ask for a slightly higher priority (nice -5). Without the right to it nothing breaks; it can cost speed
+    while other programs keep the cores busy. To allow it: sudo setcap cap_sys_nice+ep bin/nibbler
+  - Under WSL 2 Windows gives Linux half of the memory at most: with less than 32 GB of memory in the laptop set
+    memory= under [wsl2] in .wslconfig. Laptop on mains power: on the battery everything is much slower.
+
+The Nibbler App does not run on this system: it is for Windows, and for Linux on arm64.
+
+Remove it
+  Stop the server and delete the folder. Nothing else was written.
+
+License: Nibbler is MIT licensed (LICENSE). THIRD-PARTY-NOTICES.md lists the code by others in it.
+sha256sum -c SHA256SUMS checks the files of this folder.

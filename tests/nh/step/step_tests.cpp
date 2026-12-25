@@ -3,7 +3,11 @@
 // states where something else needs them while the chain has not stored them (a snapshot, a verify step); then both
 // forms' speeds in turn (A B B A ...). Needs the checkpoint (src/model/devdirs.h).
 // nh_step_tests [<ids file> [tokens [speed rounds [tokens of Model::profile, both forms]]]]; about 30 s.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "src/sys/linux.h"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -112,7 +116,11 @@ void test_product() {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);   // as the server's step loop
+#else
+    fp4::sys::raise_thread();
+#endif
     test_product();
     std::string path = __FILE__;
     path = path.substr(0, path.find_last_of("/\\") + 1) + "../spec/rewrite.ids";

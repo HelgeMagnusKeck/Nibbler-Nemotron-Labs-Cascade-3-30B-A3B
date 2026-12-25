@@ -236,7 +236,7 @@ struct Expected {
     int pads = 0;
     uint64_t key = 0;
 };
-Expected expected_image(std::string_view bytes) {
+[[maybe_unused]] Expected expected_image(std::string_view bytes) {
     Expected e;
     const std::span<const uint8_t> b(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
     auto size = media::probe_image(b);
@@ -267,7 +267,7 @@ std::string chat_tool(std::string_view url, std::string_view content, std::strin
            jstr(args) + R"(}}]}, {"role": "tool", "tool_call_id": "call_1", "content": )" + std::string(content) + "}]}";
 }
 
-const json::Value& vstats(J& m) { return m["engine"]["vision"]; }
+[[maybe_unused]] const json::Value& vstats(J& m) { return m["engine"]["vision"]; }
 
 // ---------------------------------------------------------------------------------------------------- unit
 

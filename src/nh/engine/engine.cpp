@@ -4,7 +4,11 @@
 // Mamba state cannot be rewound; the KV cache is prefix-valid and stays on the GPU, so a snapshot is usable while a slot
 // still holds the same ids before its position) and, with --host-cache-gib, the K and V of earlier conversations in
 // pinned system RAM (host_tier.h). README.md in this folder has the whole picture.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "src/sys/linux.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -58,6 +62,8 @@ public:
     static Result<std::unique_ptr<Engine>> create(const Settings& st) {
 #if defined(_WIN32) && !defined(NIBBLER_N1X)
         FP4_TRY(gpu::start_laptop());
+#elif !defined(_WIN32)
+        FP4_TRY(gpu::check_machine());
 #endif
         std::unique_ptr<NhEngine> e(new NhEngine);
         const nh::Setup s = nh::resolve(st);
@@ -102,7 +108,11 @@ public:
         e->th_ = std::thread([p = e.get()] {
             // The step loop waits on the GPU and launches the next graph at once: a time slice lost to other programs
             // here costs a whole step (the cores' pool runs at this priority too).
+#ifdef _WIN32
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#else
+            sys::raise_thread();
+#endif
             p->loop();
         });
         return std::unique_ptr<Engine>(std::move(e));

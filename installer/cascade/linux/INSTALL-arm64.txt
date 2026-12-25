@@ -1,0 +1,44 @@
+Nibbler for Nemotron Cascade-3 - a server for Nemotron-Labs-Cascade-3-30B-A3B on the NVIDIA DGX Spark (preview)
+================================================================================================================
+https://github.com/HelgeMagnusKeck/Nibbler-Nemotron-Labs-Cascade-3-30B-A3B
+
+This package is for Linux on the NVIDIA DGX Spark (the GB10 chip). It has not run on a DGX Spark yet: it was made and
+tested on a laptop with the RTX Spark N1X, which has the same GPU and the same cores, in Ubuntu 24.04 under Windows
+(WSL 2). A report from a real one is welcome, good or bad.
+
+What it needs
+  - An NVIDIA DGX Spark, or another machine with the GB10 (compute capability 12.1); every other GPU is refused
+  - DGX OS 7 or Ubuntu 24.04 for arm64, with glibc 2.38 or newer and libcurl (sudo apt install libcurl4t64)
+  - NVIDIA driver 580 or newer (nvidia-smi says which one is there)
+  - About 21 GB of the machine's memory with the default context of 262144 tokens
+  - The model, Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4 from Hugging Face (5 safetensors shards, 21 GB, with
+    config.json and tokenizer.json). It is not part of this package and keeps its own license, which is on its Hugging
+    Face page.
+
+Start it
+  1. Unpack: tar xzf Nibbler-Cascade-<version>-linux-arm64.tar.gz, then cd into the folder.
+  2. Download the model's files into a folder of your own, for example ~/models/cascade-3. They are read there and
+     not copied.
+  3. ./start-nibbler.sh --model-dir ~/models/cascade-3
+
+     The server answers on http://127.0.0.1:8086 with the OpenAI and Anthropic APIs, model id
+     nemotron-cascade-3-30b-a3b-nibbler. Ctrl+C stops it. With --background it goes on when the terminal closes:
+     ./stop-nibbler.sh ends it then.
+  --plan      prints what a start would take of the memory, as one line of JSON, and starts nothing.
+  --ctx N     the context in tokens, up to 262144 (the default).
+  --slots N   answers up to N requests at the same time, 8 at most (default 1: the others wait). Each more takes about
+              0.8 GB at the default context.
+  --drafter-dir <folder>  a small second model that drafts new text: new code is written about 14 % faster (measured
+              on the N1X under Windows). It is latencylabs/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2 from Hugging Face
+              (0.8 GB), not part of this package either.
+  --host 0.0.0.0 --api-key <key> lets other machines on your network use it.
+  bin/nibbler --help lists every option. The server reads text only: requests with pictures get an error.
+
+The server's threads ask for a slightly higher priority (nice -5). Without the right to it nothing breaks; it can cost
+speed while other programs keep the cores busy. To allow it: sudo setcap cap_sys_nice+ep bin/nibbler
+
+Remove it
+  Stop the server and delete the folder. Nothing else was written.
+
+License: Nibbler is MIT licensed (LICENSE). THIRD-PARTY-NOTICES.md lists the code by others in it.
+sha256sum -c SHA256SUMS checks the files of this folder.

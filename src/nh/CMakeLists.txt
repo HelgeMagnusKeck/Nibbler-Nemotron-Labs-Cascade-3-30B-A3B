@@ -8,6 +8,11 @@ if(NIBBLER_MACHINE STREQUAL "n1x")
     set(FP4_NH_VERIFY verify.cu slots.h slots.cu batch.h batch.cpp dflash/many_k.h dflash/many.cu)
 else()
     set(FP4_NH_CORES cpu_moe.cpp)
+    if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+        # MSVC takes these intrinsics as they are. -O3 unrolls and -fno-math-errno makes lrintf one instruction, as
+        # /O2 does; neither changes a rounding.
+        set_source_files_properties(cpu_moe.cpp PROPERTIES COMPILE_OPTIONS "-mavxvnni;-O3;-fno-math-errno")
+    endif()
 endif()
 add_library(fp4_nh STATIC
     nh.h

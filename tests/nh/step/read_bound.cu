@@ -1,6 +1,7 @@
 // read_bound.cu - the memory's ceiling for a decode step at this moment: a PDL chain in one graph that only reads as
 // many bytes as a step does, in kernels of an expert product's size (16 bytes per lane, the L1 passed by).
 #include <algorithm>
+#include <cstdint>
 #include <vector>
 
 #include "src/nh/pdl.cuh"

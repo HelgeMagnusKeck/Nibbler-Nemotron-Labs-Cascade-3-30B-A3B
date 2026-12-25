@@ -1,5 +1,8 @@
 # Testing Nibbler on a DGX Spark
 
+> This page is about Nibbler's Qwen4 server, from which this repository was forked: its installer, its port and its numbers.
+> The Cascade-3 server's Linux version is described in [docs/linux.md](linux.md); no DGX Spark has run it yet.
+
 Nibbler's Linux version was written for the NVIDIA DGX Spark, but its developer has no DGX Spark. It was built and
 tested under WSL 2 on a laptop with the same chip (the RTX Spark N1X): there everything passes, and the answers
 are the same as under Windows, bit for bit. What only a real DGX Spark can show is listed below. If you have one,
@@ -22,7 +25,7 @@ fixed since, and since 0.4.6 the Linux version is built with CUDA 13.0, which th
 [section 2](#2-install)). More reports are still welcome: a Spark on the stock driver, other machines and settings
 above all.
 The details:
-[docs/linux.md](linux.md#the-first-run-on-a-dgx-spark).
+[Nibbler's docs/linux.md](https://github.com/HelgeMagnusKeck/Nibbler/blob/main/docs/linux.md#the-first-run-on-a-dgx-spark).
 
 **Nothing is sent anywhere by itself.** You copy the outputs into a report yourself (see
 [What to send back](#what-to-send-back)). Read them before you post them: the start log names folders, and so your

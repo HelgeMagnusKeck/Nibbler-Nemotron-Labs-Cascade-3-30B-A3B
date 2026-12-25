@@ -1,7 +1,11 @@
 // run.cpp - nh-run: loads Cascade-3, reads a prompt given as token ids, decodes greedily and prints the speeds
 // (prompt and decode tokens per second, the cores' busy share), the generated ids and optionally the logits of the
 // prompt's last position for a comparison with the reference (tools/ref).
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "src/sys/linux.h"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -220,9 +224,17 @@ int rows_bench(nh::Model& model, const std::vector<int32_t>& ids, int reps, bool
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);   // as the server's step loop
+#else
+    sys::raise_thread();
+#endif
     nh::ModelOptions opt;
+#ifdef _WIN32
     opt.dir = fp4::model::kDevModelDir;
+#else
+    opt.dir = fp4::model::dev_model_dir();   // no folder is compiled in: NIBBLER_MODEL_DIR or NIBBLER_MODELS
+#endif
     std::vector<int32_t> ids;
     int n = 128, repeat = 1, prof = 0, spec = 0, ngram_max = 3, ngram_min = 2;
     bool fixed_k = false;

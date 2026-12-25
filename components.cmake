@@ -35,7 +35,10 @@ set(FP4_ALL_COMPONENTS
     tests/nh/step
     tests/nh/fattn
 )
-# The laptop's core pool and its lab: its cores, its PCIe link and its clocks (AVX-VNNI kernels).
+# The laptop's core pool and its lab: its cores, its PCIe link and its clocks (AVX-VNNI kernels). The lab is Windows only.
 if(NIBBLER_MACHINE STREQUAL "rtx4070")
-    list(APPEND FP4_ALL_COMPONENTS tests/nh/cores lab/hw)
+    list(APPEND FP4_ALL_COMPONENTS tests/nh/cores)
+    if(WIN32)
+        list(APPEND FP4_ALL_COMPONENTS lab/hw)
+    endif()
 endif()

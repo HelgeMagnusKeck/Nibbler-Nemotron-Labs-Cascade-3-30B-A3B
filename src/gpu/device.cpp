@@ -9,6 +9,9 @@
 #include <intrin.h>   // start_laptop: cpuid
 #endif
 #else
+#ifdef __x86_64__
+#include <cpuid.h>   // check_machine
+#endif
 #include "src/gpu/device_linux.h"
 #endif
 
@@ -101,8 +104,14 @@ constexpr const char *kDriverMin = "", *kDriverTo = "";
 
 std::unexpected<Error> no_gpu() { return fail("no NVIDIA GPU was found: {}", kNotN1X); }
 #else
+#ifdef NIBBLER_N1X
 constexpr const char* kNotN1X =
     "this build runs only on the DGX Spark's NVIDIA GB10 or the NVIDIA N1X (compute capability 12.1)";
+constexpr const char* kStockDriver = "DGX OS 7's driver 580 runs CUDA 13.0 builds";
+#else
+constexpr const char* kNotN1X = "this build runs only on the RTX 4070 Laptop GPU (compute capability 8.9)";
+constexpr const char* kStockDriver = "driver 580 and newer run CUDA 13.0 builds";
+#endif
 
 // After a GPU fault (Xid 62, then 154 "recovery action PF FLR", issue #7) the driver hides the GB10 from CUDA until it
 // is reset: CUDA then sees no device, which is not the same as a machine without one.
@@ -128,10 +137,9 @@ std::unexpected<Error> too_old(int driver, int runtime) {
 // 13.5, landed here on a stock DGX Spark). Name the CUDA version the driver must support.
 std::unexpected<Error> too_old(int driver, int runtime) {
     return fail("the NVIDIA driver is too old: it supports CUDA {}.{}, this build needs CUDA {}.{}. Install an NVIDIA "
-                "driver for CUDA {}.{} or newer (DGX OS 7's driver 580 runs CUDA 13.0 builds; nvidia-smi shows the "
-                "driver's CUDA version), then start again",
+                "driver for CUDA {}.{} or newer ({}; nvidia-smi shows the driver's CUDA version), then start again",
                 driver / 1000, driver % 1000 / 10, runtime / 1000, runtime % 1000 / 10, runtime / 1000,
-                runtime % 1000 / 10);
+                runtime % 1000 / 10, kStockDriver);
 }
 #endif
 
@@ -146,9 +154,8 @@ Result<DriverVersions> check_driver() {
         return fail("no NVIDIA driver was found: install the NVIDIA driver{}; {}", kDriverMin, kNotN1X);
 #else
     if (v.driver == 0)
-        return fail("no NVIDIA driver was found: install an NVIDIA driver for CUDA {}.{} or newer (DGX OS 7's "
-                    "driver 580 runs CUDA 13.0 builds); {}",
-                    v.runtime / 1000, v.runtime % 1000 / 10, kNotN1X);
+        return fail("no NVIDIA driver was found: install an NVIDIA driver for CUDA {}.{} or newer ({}); {}",
+                    v.runtime / 1000, v.runtime % 1000 / 10, kStockDriver, kNotN1X);
 #endif
     if (v.driver < v.runtime) return too_old(v.driver, v.runtime);
     return v;
@@ -185,6 +192,36 @@ Result<void> start_laptop() {
     state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
     state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
     SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof state);   // refused: a slower load
+    return {};
+}
+#endif
+
+#ifndef _WIN32
+Result<void> check_machine() {
+    if (const auto v = check_driver(); !v) return std::unexpected(v.error());
+    int count = 0, major = 0, minor = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1) return no_gpu();
+    FP4_CUDA(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0));
+    FP4_CUDA(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0));
+#ifdef NIBBLER_N1X
+    const bool right = major == 12 && minor == 1;
+#else
+    const bool right = major == 8 && minor == 9;
+#endif
+    if (!right) {
+        cudaDeviceProp prop{};
+        FP4_CUDA(cudaGetDeviceProperties(&prop, 0));
+        return fail("{}; this computer's GPU is '{}' (compute capability {}.{}). With several GPUs CUDA_VISIBLE_DEVICES "
+                    "chooses one", kNotN1X, prop.name, major, minor);
+    }
+#ifdef __x86_64__
+    const bool avx2 = __builtin_cpu_supports("avx2");   // with the kernel's support for its registers
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    const bool vnni = __get_cpuid_count(7, 1, &a, &b, &c, &d) && (a >> 4 & 1);
+    if (!avx2 || !vnni)
+        return fail("this build needs a CPU with AVX2 and AVX-VNNI (Intel Core of the 12th generation or newer, AMD Zen 5): "
+                    "the cores compute a part of the model. This computer's CPU has {}", avx2 ? "no AVX-VNNI" : "no AVX2");
+#endif
     return {};
 }
 #endif

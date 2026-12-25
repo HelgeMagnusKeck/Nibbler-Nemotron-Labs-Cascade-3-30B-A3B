@@ -5,7 +5,11 @@
 #include "src/nh/model.h"
 
 #include <cuda_runtime.h>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "src/sys/linux.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -60,6 +64,7 @@ void parallel_for(int n, const std::function<void(int)>& fn, int threads = 20) {
     for (auto& t : th) t.join();
 }
 
+#ifdef _WIN32
 struct Mapped {
     HANDLE file = INVALID_HANDLE_VALUE, map = nullptr;
     const uint8_t* base = nullptr;
@@ -69,6 +74,9 @@ struct Mapped {
         if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
     }
 };
+#else
+using Mapped = sys::MappedFile;
+#endif
 
 }  // namespace
 
@@ -479,6 +487,7 @@ struct Model::Impl {
     Result<void> map_files() {
         for (const auto& f : index.files()) {
             auto m = std::make_unique<Mapped>();
+#ifdef _WIN32
             m->file = CreateFileW(f.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                   FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
             if (m->file == INVALID_HANDLE_VALUE) return fail("cannot open {}", f.string());
@@ -486,6 +495,9 @@ struct Model::Impl {
             if (!m->map) return fail("cannot map {}", f.string());
             m->base = static_cast<const uint8_t*>(MapViewOfFile(m->map, FILE_MAP_READ, 0, 0, 0));
             if (!m->base) return fail("cannot view {}", f.string());
+#else
+            if (!m->open(f)) return fail("cannot open or map {}: {}", f.string(), std::strerror(errno));
+#endif
             maps.push_back(std::move(m));
         }
         return {};
@@ -515,6 +527,9 @@ struct Model::Impl {
                 for (size_t pi = 0; pi < src.size(); ++pi) {
                     const int64_t cnt = static_cast<int64_t>(rows[pi]) * k;
                     const int64_t a = std::max(lo, off), b = std::min(hi, off + cnt);
+#ifndef _WIN32
+                    if (a < b) sys::read_in(src[pi] + (a - off), static_cast<size_t>(b - a) * 2);
+#endif
                     if (a < b) mm = std::max(mm, bf16_absmax(src[pi] + (a - off), b - a));
                     off += cnt;
                 }
@@ -644,6 +659,11 @@ struct Model::Impl {
             }
         }
         if (!plan_free) CK(cudaMemGetInfo(&free_b, &total_b));
+#if !defined(_WIN32) && defined(NIBBLER_N1X)
+        // The DGX Spark's one memory: CUDA's figure is said to leave out what lies idle in the page cache (the checkpoint
+        // itself, a download), which the kernel gives back to whoever asks; its own figure counts it as free.
+        if (!plan_free && !sys::under_wsl()) free_b = std::max<size_t>(free_b, sys::ram_available());
+#endif
         const uint64_t reserve = static_cast<uint64_t>(opt.reserve_mib) << 20;
         if (free_b < reserve + (uint64_t(2) << 30)) {
             mem.error = std::format("only {} MiB free on the GPU", free_b >> 20);
@@ -799,10 +819,17 @@ struct Model::Impl {
         cores = kHasCorePool || can_hold0 < kMoeLayers * kExperts;   // the pool's kernels take a job for granted (kernels.cu)
         if constexpr (!kHasCorePool) {
             if (cores) {
+#ifdef _WIN32
                 mem.error = std::format("the GPU has room for {} of the {} routed experts ({} MiB free): this build needs "
                                         "all of them there. Raise the GPU's share of the memory (NVIDIA app), close "
                                         "programs that use the GPU, or take a smaller --ctx",
                                         can_hold0, kMoeLayers * kExperts, free_b >> 20);
+#else
+                mem.error = std::format("the GPU has room for {} of the {} routed experts ({} MiB free): this build needs "
+                                        "all of them there. Close programs that hold much memory (on the DGX Spark the GPU "
+                                        "and the programs share it), or take a smaller --ctx",
+                                        can_hold0, kMoeLayers * kExperts, free_b >> 20);
+#endif
                 if (!plan_free) return fail("{}", mem.error);
                 can_hold0 = kMoeLayers * kExperts;   // the plan goes on with what it would take
                 cores = false;
@@ -865,6 +892,19 @@ struct Model::Impl {
         mem.pinned = mem.embedding + mem.cold_experts + mem.buffers + mem.drafter_pinned;
         mem.kv_position = static_cast<int>(kAttnLayers * (opt.kv8 ? kKVDim * 2 + 4 * 2 * 2 : kKVDim * 2 * 2));
         if (plan_free) return {};
+#ifndef _WIN32
+        // Pinned memory is the kernel's to give, without a limit (ulimit -l does not count it), and when it runs out the
+        // kernel ends programs, this one or others: so the start asks first. One memory for GPU and programs: both parts.
+        {
+            const uint64_t want = mem.pinned + mem.staging + (kHasCorePool || sys::under_wsl() ? 0 : mem.device);
+            const uint64_t have = sys::ram_available();
+            if (have > 0 && want > have)
+                return fail("this start takes {:.1f} GB of system memory that stays reserved while the server runs, and "
+                            "{:.1f} GB are available: close programs{}",
+                            want / 1e9, have / 1e9,
+                            sys::under_wsl() ? ", or give WSL more (memory= under [wsl2] in .wslconfig, then wsl --shutdown)" : "");
+        }
+#endif
         CK(cudaMalloc(&wblock, wsize));
         for (const auto& b : bufs) {
             *b.p = walloc(b.bytes);
@@ -958,6 +998,9 @@ struct Model::Impl {
             CK(cudaHostAlloc(reinterpret_cast<void**>(&emb), static_cast<size_t>(kVocab) * kHidden * 2, cudaHostAllocMapped | cudaHostAllocPortable));
             parallel_for(64, [&](int i) {
                 const size_t total = static_cast<size_t>(kVocab) * kHidden * 2, lo = total * i / 64, hi = total * (i + 1) / 64;
+#ifndef _WIN32
+                sys::read_in(e + lo, hi - lo);
+#endif
                 std::memcpy(reinterpret_cast<uint8_t*>(emb) + lo, e + lo, hi - lo);
             });
             rep.pinned_bytes += static_cast<uint64_t>(kVocab) * kHidden * 2;
@@ -970,7 +1013,14 @@ struct Model::Impl {
         if (n_cold > 0) {
             if (cudaHostAlloc(reinterpret_cast<void**>(&expert_host), expert_host_bytes, cudaHostAllocPortable) != cudaSuccess) {
                 cudaGetLastError();
+#ifdef _WIN32
                 return fail("cannot pin {:.1f} GB of system RAM for the routed experts", expert_host_bytes / 1e9);
+#else
+                return fail("cannot pin {:.1f} GB of system RAM for the routed experts ({:.1f} GB are available){}",
+                            expert_host_bytes / 1e9, sys::ram_available() / 1e9,
+                            sys::under_wsl() ? ": under WSL the GPU can use at most half of Windows' RAM for it, and no more "
+                                               "than WSL has (memory= under [wsl2] in .wslconfig)" : "");
+#endif
             }
             rep.pinned_bytes += expert_host_bytes;
         }
@@ -1009,6 +1059,10 @@ struct Model::Impl {
                 p[k] = maps[t->file]->base + t->offset;
             }
             float gsu, gsd;
+#ifndef _WIN32
+            sys::read_in(p[0], static_cast<size_t>(kInter) * kHidden / 2);
+            sys::read_in(p[2], static_cast<size_t>(kInter) * kHidden / 2);
+#endif
             std::memcpy(&gsu, p[4], 4);
             std::memcpy(&gsd, p[5], 4);
             uint8_t* un = dst;

@@ -922,6 +922,9 @@ void combine_norm_case(Rng& rng, int n) {
     router_rows_x(static_cast<uint16_t*>(drw), dx, dri, static_cast<float*>(dw), n, dl2, nullptr);
     CK(cudaMemcpy(l2.data(), dl2, l2.size() * 4, cudaMemcpyDeviceToHost));
     for (int terms = 1; terms <= 2; ++terms) {
+        // One term leaves the second one's codes as they are (its scales are 0): from the check above they may differ
+        for (uint8_t* d : {dq1, dq2}) CK(cudaMemset(d, 0xa5, q1.size()));
+        for (uint8_t* d : {ds1, ds2}) CK(cudaMemset(d, 0xa5, s1.size()));
         rmsnorm_rows_n4(dx, static_cast<float*>(dw), n, dq2, ds2, nullptr, terms);
         rmsnorm_router_rows_n4(dx, static_cast<float*>(dw), static_cast<uint16_t*>(drw), n, dq1, ds1, dl1, nullptr, terms);
         CK(cudaGetLastError());

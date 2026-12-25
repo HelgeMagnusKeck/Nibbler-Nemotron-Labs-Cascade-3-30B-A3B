@@ -65,7 +65,7 @@ uint16_t h_bits(float f) {
 }
 double h_val(uint16_t b) {
     __half h;
-    std::memcpy(&h, &b, 2);
+    std::memcpy(static_cast<void*>(&h), &b, 2);
     return static_cast<double>(__half2float(h));
 }
 

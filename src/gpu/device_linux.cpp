@@ -227,7 +227,11 @@ Result<KernelMemory> kernel_memory() {
     return m;
 }
 
+#ifdef NIBBLER_N1X
 bool unified_memory() { return ::access("/dev/dxg", F_OK) != 0; }
+#else
+bool unified_memory() { return false; }   // the RTX 4070 Laptop GPU has memory of its own
+#endif
 
 Result<Pool> memory_pool() {
     Pool p;
@@ -321,17 +325,12 @@ Result<SystemMemory> system_memory() {
         m.share_used = km->total - km->available;
         return m;
     }
-    if (device().cc_major != 0) {
-        size_t free = 0, total = 0;
-        FP4_CUDA(cudaMemGetInfo(&free, &total));
-        m.share = total, m.share_used = total - free;
-    } else {
-        // No context yet (Core::plan), and none may be made here: start() must still find the device untouched to
-        // set its flags. The device's size needs no context; what is in use of it stays unknown (0).
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) m.share = prop.totalGlobalMem;
-        else (void)cudaGetLastError();
-    }
+    // Only CUDA has the figures (NVML is not linked), and only with a context: this makes one where there is none. In
+    // this server only --plan asks, whose process ends afterwards.
+    m.own_context = true;
+    size_t free = 0, total = 0;
+    FP4_CUDA(cudaMemGetInfo(&free, &total));
+    m.share = total, m.share_used = total - free;
     return m;
 }
 

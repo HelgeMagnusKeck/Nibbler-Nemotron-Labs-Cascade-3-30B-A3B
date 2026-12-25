@@ -3,7 +3,11 @@
 // those products bit for bit; a prompt chunk's rows (RowsJob) with few and with many rows an expert; the read-ahead;
 // a job that finds the pool parked. Prints a hash of every result: the same number on every machine whose products
 // round alike (the laptop, its x64 code under emulation, its code on Arm: tools/check4070.ps1 compares them).
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "src/sys/linux.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -19,6 +23,11 @@
 using namespace fp4::nh;
 
 namespace {
+
+#ifndef _WIN32
+void SwitchToThread() { fp4::sys::yield_thread(); }
+void Sleep(unsigned ms) { fp4::sys::sleep_ms(ms); }
+#endif
 
 int g_failed = 0, g_checks = 0;
 uint64_t g_hash = 1469598103934665603ull;
@@ -88,7 +97,9 @@ void products(const Mat& m, bool is_signed, Rng& g) {
     std::vector<std::vector<float>> in(kMaxRows, std::vector<float>(k));
     for (int r = 0; r < kMaxRows; ++r) {
         for (int i = 0; i < k; ++i) {
-            const float v = (g.unit() - 0.5f) * std::ldexp(1.0f, static_cast<int>(g.next() % 9) - 4);
+            // One draw a statement: within one expression the compilers draw in different orders, and then the hash differs
+            const float scale = std::ldexp(1.0f, static_cast<int>(g.next() % 9) - 4);
+            const float v = (g.unit() - 0.5f) * scale;
             in[r][i] = is_signed ? v : std::max(v, 0.0f);   // relu^2 has zeros, whole blocks of them too
         }
         if (!is_signed) std::fill_n(in[r].begin() + 32, 16, 0.0f);
@@ -194,7 +205,11 @@ void random_x(Rng& g, int8_t* q, int32_t* c, float* s) {
 
 int main() {
     // as nh-run and the server's step loop: a normal thread would wait for the pool's spinning ones to park
+#ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#else
+    fp4::sys::raise_thread();
+#endif
     Rng g{0x9e3779b97f4a7c15ull};
     constexpr int kE = 7, kLayerA = 3, kLayerB = 22;   // experts used, on two layers
     std::vector<Mat> up, down;

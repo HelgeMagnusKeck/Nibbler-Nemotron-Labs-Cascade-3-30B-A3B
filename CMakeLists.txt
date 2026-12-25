@@ -42,19 +42,28 @@ endif()
 add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 add_link_options(/LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO)
 else()
-# Linux, for the DGX Spark (GB10: the N1X's GPU and cores under Linux), built by build.sh with GCC 14 on aarch64.
+# Linux, built by build.sh with GCC 14: n1x on aarch64 for the DGX Spark (GB10: the N1X's GPU and cores under Linux),
+# rtx4070 on x86_64 for the laptop with the RTX 4070 (Ubuntu 24.04).
 # The same intent as the MSVC flags: full optimisation, no RTTI, unused code dropped at link time.
 # -fsigned-char: char is signed with MSVC on Arm64 and unsigned with GCC on aarch64; the sources were written and
 # measured with the signed one (comparisons of bytes, the tokenizer, the JSON scanner), so Linux gets the same.
-# NIBBLER_MCPU: the cores to compile for. "native" is right when the machine that builds is the one that runs, and
+# NIBBLER_MCPU: the Arm cores to compile for. "native" is right when the machine that builds is the one that runs, and
 # when a laptop with the N1X builds for the DGX Spark (the same cores).
-set(NIBBLER_MCPU "native" CACHE STRING "GCC -mcpu value for the host code")
+set(NIBBLER_MCPU "native" CACHE STRING "GCC -mcpu value for the host code (aarch64)")
+# x86-64-v3: AVX2, FMA and BMI, what /arch:AVX2 allows on Windows. AVX-VNNI is asked for in one file (src/nh), so that
+# a CPU without it still gets as far as the sentence that says so (gpu::check_machine).
+if(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+    set(FP4_CORES -march=x86-64-v3)
+    add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-march=x86-64-v3>)
+else()
+    set(FP4_CORES -mcpu=${NIBBLER_MCPU})
+endif()
 # No source is a C++ module: without this CMake has GCC scan every file for modules before it compiles one.
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 # NIBBLER_OPT: the optimisation level, a variable so that another one can be measured against it.
 set(NIBBLER_OPT "-O2" CACHE STRING "GCC optimisation level for the host code")
 add_compile_options(
-    $<$<COMPILE_LANGUAGE:CXX>:${NIBBLER_OPT}> $<$<COMPILE_LANGUAGE:CXX>:-mcpu=${NIBBLER_MCPU}>
+    $<$<COMPILE_LANGUAGE:CXX>:${NIBBLER_OPT}> $<$<COMPILE_LANGUAGE:CXX>:${FP4_CORES}>
     $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti> $<$<COMPILE_LANGUAGE:CXX>:-fsigned-char>
     # GCC fuses a*b+c into one fma unless told not to (its default for C++ is -ffp-contract=fast); MSVC does not.
     # Host arithmetic must round as it does on Windows: kern_qsa_tests failed 6 of 134 checks against its host

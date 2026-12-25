@@ -1,7 +1,8 @@
 #!/bin/bash
 # build-release.sh - builds nibbler for other machines into the build "relbuild": NIBBLER_RELEASE on (no development
 # folders compiled in, src/model/paths.h; no CUDA -lineinfo, whose line tables carry the source files' full paths),
-# only the server and what it links. Then tools/release/package.sh makes the archive from it.
+# only the server and what it links. Then tools/release/package.sh makes the archive from it. The processor decides the
+# machine, as in build.sh: aarch64 for the DGX Spark, x86_64 for the laptop with the RTX 4070.
 # The Linux twin of build-release.ps1.
 #   tools/release/build-release.sh [build name]
 # NIBBLER_CMAKE_ARGS adds cmake options, for example -DNIBBLER_MCPU=<cores> when the machine that builds has other
@@ -11,10 +12,9 @@ set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 name=${1:-relbuild}
 case $name in '' | */* | .*) echo "build-release.sh: not a build name: $name" >&2; exit 2 ;; esac
-# The components nibbler needs (the test programs and labs are not built), as build-release.ps1 lists them.
-# src/vision (the vision tower) is linked by the server only when it is in the build.
-components='src/gpu+src/json+src/net+src/text+src/chat+src/grammar+src/media+src/model+src/load+src/kern/prod+src/kern/moe+'
-components+='src/kern/gdn+src/kern/qsa+src/kern/hc+src/kern/head+src/kern/draft+src/kern/ple+src/vision+src/engine+src/server'
+# The components nibbler needs (the test programs are not built), as build-release.ps1 lists them.
+components='src/json+src/net+src/text+src/chat+src/media+src/grammar+src/server+src/model+src/nh/gemm+src/nh/fattn+'
+components+='src/nh/sample+src/nh+src/nh/engine'
 
 # Where build.sh puts its builds (its own rule), named here so that both scripts mean the same folder
 if [ -n "${NIBBLER_BUILD_ROOT:-}" ]; then
@@ -36,10 +36,9 @@ if [ ! -x "$b/bin/nibbler" ]; then
     echo "The release build made no $b/bin/nibbler." >&2
     exit 1
 fi
-# Did the vision tower make it in? src/server/gpu_tower.cpp, built only with src/vision, says so at start.
-# A release without it could not read pictures, so it stops here, as build-release.ps1 does.
-if ! grep -q -a -F 'src/vision on the GPU' "$b/bin/nibbler"; then
-    echo 'The release build has no vision tower (no src/server/gpu_tower.cpp in nibbler): it cannot read pictures.' >&2
+# The Cascade-3 engine made it in (src/nh/engine): its error text says so. Without it only --fake would run.
+if ! grep -q -a -F 'loading Cascade-3' "$b/bin/nibbler"; then
+    echo 'The release build has no Cascade-3 engine (src/nh/engine): is it in the build?' >&2
     exit 1
 fi
 echo "Release build: $b/bin/nibbler"

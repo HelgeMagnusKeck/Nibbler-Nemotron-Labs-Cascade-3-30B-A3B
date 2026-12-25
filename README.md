@@ -296,7 +296,7 @@ it repeated reads are bit-identical.
 ## Requirements
 
 One of these two machines; others have not been tried. The RTX 4070's server checks GPU and CPU at the start, and on
-another one it says so and ends.
+another one it says so and ends. Under Linux: [below](#on-linux-preview).
 
 | | RTX Spark N1X | RTX 4070 laptop |
 | --- | --- | --- |
@@ -317,6 +317,21 @@ CMake and Ninja come with Visual Studio.
   hf download Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4 --local-dir %USERPROFILE%\models\cascade3-nvfp4
   ```
 
+### On Linux (Preview)
+
+The same server for the same two chips; it writes the same tokens as under Windows. **No DGX Spark and no laptop that starts
+Linux itself has run it yet:** both versions were built and tested in Ubuntu 24.04 under WSL 2, on the two laptops above. A
+report from a real one is welcome.
+
+| | Arm: NVIDIA DGX Spark | Intel: laptop with an RTX 4070 (8 GB) |
+| --- | --- | --- |
+| System | DGX OS 7 or Ubuntu 24.04, arm64 | Ubuntu 24.04 or another x86_64 Linux with glibc 2.38 or newer |
+| GPU | the GB10's (compute capability 12.1, the N1X's twin) | compute capability 8.9 with 8 GB |
+| CPU | the GB10's | AVX2 and AVX-VNNI |
+| Memory | about 21 GB of the 128 | 13 GB of pinned memory beside the system |
+| Driver | 580 or newer: DGX OS 7's own | 580 or newer |
+| To build | GCC 14, CMake, Ninja, CUDA 13.0, libcurl's headers | the same |
+
 ## Building and running
 
 **You need not build it.** The [releases](https://github.com/HelgeMagnusKeck/Nibbler-Nemotron-Labs-Cascade-3-30B-A3B/releases)
@@ -324,12 +339,19 @@ have a package for each machine: unpack it and follow its `INSTALL.txt`.
 
 - **RTX Spark N1X:** `Nibbler-Cascade-<version>-win-arm64.zip`
 - **RTX 4070 laptop:** `Nibbler-Cascade-<version>-win-x64.zip`
+- **DGX Spark, Linux:** `Nibbler-Cascade-<version>-linux-arm64.tar.gz`
+- **RTX 4070 laptop, Linux:** `Nibbler-Cascade-<version>-linux-x64.tar.gz`
+
+The Linux packages (Preview) are there since 0.4.13. They start with `./start-nibbler.sh --model-dir <folder>`;
+[docs/linux.md](docs/linux.md) has the rest, and what has been tested so far.
 
 **Or let the [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App/releases/latest) do it.** It checks your PC, installs
 the server, downloads the model or takes a folder that has it, and starts and stops it:
 
 - **RTX Spark N1X:** `Nibbler-<version>-arm64.exe`; choose *Nemotron Cascade-3* in its setup.
 - **RTX 4070 laptop:** `Nibbler-<version>-x64.exe` (0.3.14 or newer); this model is the only one it offers there.
+- **DGX Spark:** `Nibbler-<version>-linux-arm64.tar.gz`, the app for Linux, looks for this server's Linux package too; nobody
+  has tried the two together yet. There is no app for Linux on x86_64.
 
 To build it yourself:
 
@@ -346,6 +368,14 @@ build\srv\bin\nibbler.exe --model-dir $env:USERPROFILE\models\cascade3-nvfp4
 
 `build.cmd` builds for the machine it runs on: an Arm64 Windows gets the build for the RTX Spark N1X (`sm_121a`), an x64
 Windows the one for the RTX 4070 laptop (`sm_89`, AVX2). The options about experts on the CPU cores do nothing on the N1X.
+
+On Linux `build.sh` does the same, for the DGX Spark on aarch64 and the RTX 4070 laptop on x86_64 (the toolchain:
+[docs/linux.md](docs/linux.md#build-from-source)):
+
+```bash
+bash build.sh main all
+build/main/bin/nibbler --model-dir ~/models/cascade3-nvfp4
+```
 
 Then point the agent at `http://127.0.0.1:8086/v1` with the model id `nemotron-cascade-3-30b-a3b-nibbler`.
 
@@ -426,6 +456,7 @@ tools/          gpu.ps1 (one GPU program at a time), cbench.py (the benchmark), 
                 Cascade-3 and the accuracy tools), gen_routing_counts.py
 docs/readme/    the pictures above, made by code
 build.cmd       the build for the machine it runs on: sm_121a and MSVC Arm64, or sm_89 and MSVC x64 (/arch:AVX2)
+build.sh        the same under Linux with GCC 14: aarch64 for the DGX Spark, x86_64 for the RTX 4070 laptop
 ```
 
 Nibbler's Qwen4 engine and its kernels (`src/engine`, `src/kern`, `src/gpu`, `src/load`, `src/vision`)

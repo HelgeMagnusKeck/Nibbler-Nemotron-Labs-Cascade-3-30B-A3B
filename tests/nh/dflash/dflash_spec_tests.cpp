@@ -138,8 +138,9 @@ int main() {
     {
         const Run plain = decode(m, start(rewrite), kTokens, How::plain);
         const Run some = decode(m, start(rewrite), kTokens, How::policy), all = decode(m, start(rewrite), kTokens, How::all);
-        // The RTX 4070's verify steps are other products than its plain ones, so a near-tie may turn a reply there: how
-        // far apart plain decode has the two tokens where they part, and the same drafts without the drafter.
+        // The RTX 4070's verify steps add up a row's experts in another order than its plain ones, and the rounding goes on in
+        // the state, so a reply may part there: how far apart plain decode has the two tokens where it does, and the same
+        // drafts without the drafter.
         auto as_plain = [&](const Run& r) {
             if (r.out == plain.out) return true;
             if (nh::kRowSteps) return false;

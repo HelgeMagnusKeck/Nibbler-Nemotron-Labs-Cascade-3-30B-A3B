@@ -14,7 +14,10 @@ namespace fp4::model {
 // expects <exe dir>\..\models or --models.
 #ifndef NIBBLER_RELEASE
 inline constexpr bool kDevFolders = true;
-#ifdef NIBBLER_N1X   // the Cascade fork's checkpoint, on the N1X and on the RTX 4070 laptop
+#ifndef _WIN32   // Linux: none compiled in, NIBBLER_MODELS or NIBBLER_MODEL_DIR and NIBBLER_DRAFTER_DIR name them
+inline constexpr const char* kDevModelDir = "";
+inline constexpr const char* kDevDrafterDir = "";
+#elif defined(NIBBLER_N1X)   // the Cascade fork's checkpoint, on the N1X and on the RTX 4070 laptop
 inline constexpr const char* kDevModelDir = "D:/Models/Xylolabs-Nemotron-Labs-Cascade-3-30B-A3B-NVFP4";
 inline constexpr const char* kDevDrafterDir = "D:/Models/latencylabs-Nemotron-Labs-Cascade-3-30B-A3B-DFlash2";
 #else

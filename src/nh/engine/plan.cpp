@@ -1,5 +1,6 @@
 // plan.cpp - Engine::plan (nibbler.exe --plan): what a start with these settings takes on this machine as it is now,
-// from Model::plan (the load's own arithmetic) and Windows' counters. No CUDA context, no weight read. The names and
+// from Model::plan (the load's own arithmetic) and Windows' counters; on Linux the kernel's, and CUDA's for a GPU with
+// memory of its own (device_linux.cpp). No CUDA context on Windows, no weight read. The names and
 // meanings are the Mistral and Qwen servers', whose plans the Nibbler app reads with the same parser.
 #include <algorithm>
 #include <cstdio>
@@ -161,6 +162,7 @@ std::string Engine::plan(const Settings& st, double device_before, int port) {
         // share is full (a start goes on there, slower: see the advice below); the RTX 4070 has its own memory only.
         // Compared with a load on the N1X alone. On the RTX 4070 it is a guess that CUDA reports what the counters leave
         // (Windows may keep some back), and with it the number of experts the plan puts on the GPU (5.6 MB each).
+        if (machine->own_context) machine->share_used = less(machine->share_used, need_of(s, {}).context);   // counted below
         free_share = less(machine->share, machine->share_used);
         free_gpu = free_share + (kHasCorePool ? 0 : less(machine->shared_segment, machine->shared_used));
         auto m = Model::plan(s.model, less(free_gpu, need_of(s, {}).context));
@@ -196,7 +198,8 @@ std::string Engine::plan(const Settings& st, double device_before, int port) {
         err = m.error;
         // The pinned memory: out of the free RAM, and of the part of it the GPU can map
         const uint64_t pin = need->pinned() + m.staging;
-        const uint64_t segment = machine->shared_segment ? less(machine->shared_segment, machine->shared_used) : ~0ull;
+        uint64_t segment = machine->shared_segment ? less(machine->shared_segment, machine->shared_used) : ~0ull;
+        if (machine->unified) segment = less(machine->ram_free, need->device());   // one pool: what the GPU's part leaves
         if (err.empty() && pin > std::min(machine->ram_free, segment))
             err = std::format("the pinned memory ({:.1f} GiB) does not fit the system RAM that is free for it ({:.1f} GiB): "
                               "close programs, or take a smaller --host-cache-gib or --snapshots",
@@ -227,11 +230,21 @@ std::string Engine::plan(const Settings& st, double device_before, int port) {
             adv = engine::share_advice(*machine, static_cast<double>(m.least + need->context + m.reserve),
                                        static_cast<double>(need->pinned()));
             text = engine::share_advice_text(*machine, adv);
+#ifndef _WIN32
+            // Nothing to set here. Under WSL the share is Windows' and CUDA's figures do not tell it.
+            if (!machine->unified) adv = {}, text.clear();
+#endif
             if (text.empty() && need->device() > free_share)
+#ifdef _WIN32
                 text = std::format("The GPU's share of the memory has {:.1f} GiB free of the {:.1f} GiB the model needs: the "
                                    "rest would lie in Windows' RAM, which the GPU reads slower. Close programs that use "
                                    "the GPU",
                                    static_cast<double>(free_share) / gib, static_cast<double>(need->device()) / gib);
+#else
+                text = std::format("{:.1f} GiB of memory are free of the {:.1f} GiB the model needs on the GPU: close "
+                                   "programs that hold much memory",
+                                   static_cast<double>(free_share) / gib, static_cast<double>(need->device()) / gib);
+#endif
         }
         w.key("advice").begin_object();
         w.key("minShareGb").integer(adv.min_gb).key("maxShareGb").integer(adv.max_gb);

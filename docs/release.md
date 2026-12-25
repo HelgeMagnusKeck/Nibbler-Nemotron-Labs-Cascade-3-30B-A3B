@@ -23,11 +23,12 @@ are dropped. Inside the zip a second `SHA256SUMS` lists every file of the packag
 - the exe or a text file holds a private string;
 - the side file does not match `installer\models.json`.
 
-Linux (in WSL or on the DGX Spark):
+Linux, the Cascade-3 server (the processor that builds decides: aarch64 for the DGX Spark, in WSL on the N1X laptop or on
+the DGX Spark; x86_64 for the RTX 4070 laptop, in its WSL or its own Linux):
 
 ```bash
 tools/release/build-release.sh    # <build root>/relbuild/bin/nibbler: NIBBLER_RELEASE, no private strings
-tools/release/package.sh          # <build root>/release/Nibbler-<version>-linux-arm64.tar.gz and SHA256SUMS
+tools/release/package.sh          # <build root>/release/Nibbler-Cascade-<version>-linux-<arm64|x64>.tar.gz, SHA256SUMS
 ```
 
 As on Windows, `SHA256SUMS` beside the tar.gz holds its checksum (and keeps the lines of other files in the folder),
