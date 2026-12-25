@@ -15,7 +15,11 @@ What it needs
     config.json, tokenizer.json and model.safetensors.index.json). It is not part of this package and keeps its own
     license, which is on its Hugging Face page.
 
-Start it
+The easy way: the Nibbler App
+  The Nibbler App (https://github.com/HelgeMagnusKeck/Nibbler-App), 0.3.14 or newer, installs this server and the model
+  for you: take its installer for x64, Nibbler-<version>-x64.exe. It starts and stops the server and shows its speed.
+
+By hand
   1. Unpack this zip to a folder.
   2. Download the model's files into a folder of your own, for example D:\Models\Cascade-3.
   3. Close programs that use the GPU: every 5.6 MB of its memory that is free holds one more part of the model.
@@ -31,8 +35,6 @@ Start it
   --host 0.0.0.0 opens the server to your network: use it together with --api-key.
   bin\nibbler.exe --help lists every option. The server answers one request at a time, further ones wait. It reads text
   only: requests with pictures get an error.
-
-The Nibbler App does not run on this laptop: it is for Arm64 computers.
 
 Remove it
   Stop the server and delete the folder.

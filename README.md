@@ -325,9 +325,11 @@ have a package for each machine: unpack it and follow its `INSTALL.txt`.
 - **RTX Spark N1X:** `Nibbler-Cascade-<version>-win-arm64.zip`
 - **RTX 4070 laptop:** `Nibbler-Cascade-<version>-win-x64.zip`
 
-On the N1X the [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App) (0.3.13 or newer) can set up the server and the
-model for you: choose *Nemotron Cascade-3* in its setup. A version of the app for x64 Windows, so for the RTX 4070 laptop, is in
-the works.
+**Or let the [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App/releases/latest) do it.** It checks your PC, installs
+the server, downloads the model or takes a folder that has it, and starts and stops it:
+
+- **RTX Spark N1X:** `Nibbler-<version>-arm64.exe`; choose *Nemotron Cascade-3* in its setup.
+- **RTX 4070 laptop:** `Nibbler-<version>-x64.exe` (0.3.14 or newer); this model is the only one it offers there.
 
 To build it yourself:
 
