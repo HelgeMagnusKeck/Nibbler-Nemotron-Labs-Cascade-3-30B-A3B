@@ -5,6 +5,9 @@
 #include <windows.h>
 #include <powrprof.h>
 #include <dxgi.h>
+#ifndef NIBBLER_N1X
+#include <intrin.h>   // start_laptop: cpuid
+#endif
 #else
 #include "src/gpu/device_linux.h"
 #endif
@@ -150,6 +153,41 @@ Result<DriverVersions> check_driver() {
     if (v.driver < v.runtime) return too_old(v.driver, v.runtime);
     return v;
 }
+
+#if defined(_WIN32) && !defined(NIBBLER_N1X)
+Result<void> start_laptop() {
+    if (const auto v = check_driver(); !v) return std::unexpected(v.error());
+    int count = 0, major = 0, minor = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1) return no_gpu();
+    FP4_CUDA(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0));
+    FP4_CUDA(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0));
+    if (major != 8 || minor != 9) {
+        cudaDeviceProp prop{};
+        FP4_CUDA(cudaGetDeviceProperties(&prop, 0));
+        return fail("{}; this computer's GPU is '{}' (compute capability {}.{})", kNotN1X, prop.name, major, minor);
+    }
+    int r[4]{};
+    __cpuid(r, 0);
+    const int leaves = r[0];
+    bool avx2 = false, vnni = false;
+    if (leaves >= 7) {
+        __cpuidex(r, 7, 0);
+        avx2 = r[1] >> 5 & 1;
+        if (r[0] >= 1) {   // eax: the last subleaf
+            __cpuidex(r, 7, 1);
+            vnni = r[0] >> 4 & 1;
+        }
+    }
+    if (!avx2 || !vnni)
+        return fail("this build needs a CPU with AVX2 and AVX-VNNI (Intel Core of the 12th generation or newer, AMD Zen 5): "
+                    "the cores compute a part of the model. This computer's CPU has {}", avx2 ? "no AVX-VNNI" : "no AVX2");
+    PROCESS_POWER_THROTTLING_STATE state{};
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof state);   // refused: a slower load
+    return {};
+}
+#endif
 
 Result<DeviceInfo> start(const StartOptions& options) {
     const auto versions = check_driver();

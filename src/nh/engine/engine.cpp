@@ -56,6 +56,9 @@ double now_ms() {
 class NhEngine final : public Engine {
 public:
     static Result<std::unique_ptr<Engine>> create(const Settings& st) {
+#if defined(_WIN32) && !defined(NIBBLER_N1X)
+        FP4_TRY(gpu::start_laptop());
+#endif
         std::unique_ptr<NhEngine> e(new NhEngine);
         const nh::Setup s = nh::resolve(st);
         if (!s.no_drafter.empty()) std::fprintf(stderr, "engine: no draft model: %s\n", s.no_drafter.c_str());

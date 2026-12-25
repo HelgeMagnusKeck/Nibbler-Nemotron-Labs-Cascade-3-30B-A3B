@@ -1,0 +1,38 @@
+Nibbler for Nemotron Cascade-3 - a server for Nemotron-Labs-Cascade-3-30B-A3B on an RTX 4070 laptop with 8 GB (preview)
+====================================================================================================================
+https://github.com/HelgeMagnusKeck/Nibbler-Nemotron-Labs-Cascade-3-30B-A3B
+
+This package is for Windows 11 x64 laptops with an RTX 4070 Laptop GPU (8 GB). It is made for and tested on one such
+laptop: a Razer Blade 15 with an Intel i7-13800H and 64 GB of memory. The model is larger than the GPU's memory, so a
+part of it runs on the CPU's cores.
+
+What it needs
+  - An NVIDIA GeForce RTX 4070 Laptop GPU with 8 GB. Other RTX 40 GPUs have not been tried; every other GPU is refused.
+  - A CPU with AVX2 and AVX-VNNI: an Intel Core of the 12th generation or newer, for example
+  - About 13 GB of system memory for the server, which stays reserved while it runs. It was only tried with 64 GB.
+  - An NVIDIA graphics driver for CUDA 13.5 or newer (tested with 621.40; the server says when yours is too old)
+  - The model, Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4 from Hugging Face (5 safetensors shards, 21 GB, with
+    config.json, tokenizer.json and model.safetensors.index.json). It is not part of this package and keeps its own
+    license, which is on its Hugging Face page.
+
+Start it
+  1. Unpack this zip to a folder.
+  2. Download the model's files into a folder of your own, for example D:\Models\Cascade-3.
+  3. Close programs that use the GPU: every 5.6 MB of its memory that is free holds one more part of the model.
+  4. In a terminal in the unpacked folder:
+
+     bin\nibbler.exe --model-dir D:\Models\Cascade-3 --port 8086
+
+     The server answers on http://127.0.0.1:8086 with the OpenAI and Anthropic APIs, model id
+     nemotron-cascade-3-30b-a3b-nibbler. Loading takes about 10 seconds, longer the first time after a restart of
+     Windows, when the files are read from the disk. Ctrl+C stops it.
+  --ctx N sets the context in tokens: 65536 by default, up to 262144. A larger one takes GPU memory from the model and
+  writes slower.
+  --host 0.0.0.0 opens the server to your network: use it together with --api-key.
+  bin\nibbler.exe --help lists every option. The server answers one request at a time, further ones wait. It reads text
+  only: requests with pictures get an error.
+
+The Nibbler App does not run on this laptop: it is for Arm64 computers.
+
+Remove it
+  Stop the server and delete the folder.

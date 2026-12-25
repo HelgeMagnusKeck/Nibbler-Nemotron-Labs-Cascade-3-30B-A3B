@@ -1,7 +1,8 @@
 # package.ps1 - makes the release of Nibbler for Nemotron Cascade-3: a staging folder and
-# Nibbler-Cascade-<version>-win-arm64.zip with bin\nibbler.exe from a build and any CUDA DLL it needs (none today:
+# Nibbler-Cascade-<version>-win-arm64.zip (the RTX Spark N1X) or -win-x64.zip (the RTX 4070 laptop: run it there, the
+# exe says which it is) with bin\nibbler.exe from a build and any CUDA DLL it needs (none today:
 # AGENTS.md wants none; one would come unchanged from the toolkit the build used, as NVIDIA's EULA lets an application
-# ship it), INSTALL.txt (installer\cascade), LICENSE, THIRD-PARTY-NOTICES.md, package.json and SHA256SUMS. A
+# ship it), INSTALL.txt (installer\cascade, INSTALL-x64.txt for x64), LICENSE, THIRD-PARTY-NOTICES.md, package.json and SHA256SUMS. A
 # program-only package: no installer scripts and no models.json (the Nibbler App installs it and the model; by hand
 # INSTALL.txt says how). It refuses an exe that needs a DLL which is neither Windows' own nor in the package
 # (dumpbin), runs it once with --help (no GPU: it must name Cascade-3 and the version) and refuses to zip when
@@ -15,7 +16,7 @@ param(
     [string]$Build = '',            # a folder under build\ or a path; empty: the newest build with bin\nibbler.exe
     [string]$Version = '0.4.12',     # the server's kVersion (src/server/server.h): keep the two equal
     [string]$Out = '',              # empty: build\release
-    [string]$CudaBin = '',          # empty: bin\arm64 of the toolkit in the build's CMakeCache.txt (CMAKE_CUDA_COMPILER)
+    [string]$CudaBin = '',          # empty: bin\<arm64 or x64> of the toolkit in the build's CMakeCache.txt (CMAKE_CUDA_COMPILER)
     [switch]$NoSmoke,
     [switch]$NoZip,
     [switch]$AllowPrivateExe        # package a development build anyway (only for tests: it names this machine's folders)
@@ -78,7 +79,16 @@ if ($Build) {
 $exe = Join-Path $bd 'bin\nibbler.exe'
 if (-not (Test-Path -LiteralPath $exe)) { Fail "No nibbler.exe in $bd\bin." }
 if (-not $Out) { $Out = Join-Path $Repo 'build\release' }
-$name = "Nibbler-Cascade-$Version-win-arm64"
+# The machine the exe is for, from its PE header
+$bytes = [IO.File]::ReadAllBytes($exe)
+$peAt = [BitConverter]::ToInt32($bytes, 0x3C)
+$arch = switch ([BitConverter]::ToUInt16($bytes, $peAt + 4)) { 0xAA64 { 'arm64' } 0x8664 { 'x64' } default { '' } }
+if (-not $arch) { Fail "$exe is neither an Arm64 nor an x64 program." }
+if ($arch -eq 'x64') {
+    $Payload.Remove('installer\cascade\INSTALL.txt')
+    $Payload['installer\cascade\INSTALL-x64.txt'] = 'INSTALL.txt'
+}
+$name = "Nibbler-Cascade-$Version-win-$arch"
 $stage = Join-Path $Out $name
 $zip = "$stage.zip"
 Say "Packaging $exe as $name"
@@ -103,18 +113,16 @@ foreach ($k in $Binary.Keys) {
 }
 
 # ---- The exe's DLLs -------------------------------------------------------------------------------------------------
-$bytes = [IO.File]::ReadAllBytes($exe)
-$peAt = [BitConverter]::ToInt32($bytes, 0x3C)
 $linker = '{0}.{1}' -f $bytes[$peAt + 24 + 2], $bytes[$peAt + 24 + 3]   # optional header: major, minor linker version
 $dumpbin = (Get-Command dumpbin -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 if (-not $dumpbin) {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     if (Test-Path $vswhere) {
-        $dumpbin = & $vswhere -latest -products * -prerelease -find 'VC\Tools\MSVC\**\bin\Hostarm64\arm64\dumpbin.exe' 2>$null | Select-Object -First 1
+        $dumpbin = & $vswhere -latest -products * -prerelease -find "VC\Tools\MSVC\**\bin\Host$arch\$arch\dumpbin.exe" 2>$null | Select-Object -First 1
     }
 }
 # Without dumpbin the DLLs nibbler.exe needs are unknown, and a package that lacks one does not start elsewhere
-if (-not $dumpbin) { Fail 'dumpbin.exe not found (Visual Studio Build Tools, ARM64 tools): the DLLs nibbler.exe needs cannot be checked.' }
+if (-not $dumpbin) { Fail "dumpbin.exe not found (Visual Studio Build Tools, C++ $arch tools): the DLLs nibbler.exe needs cannot be checked." }
 function Get-Dependents([string]$Path) {
     @(& $dumpbin /nologo /dependents $Path | ForEach-Object { if ($_ -match '^\s+(\S+\.dll)\s*$') { $Matches[1] } })
 }
@@ -125,7 +133,7 @@ if (-not $CudaBin) {
     if (Test-Path -LiteralPath $cache) { $nvcc = Select-String -LiteralPath $cache -Pattern '^CMAKE_CUDA_COMPILER:FILEPATH=(.+)$' | Select-Object -First 1 }
     if ($nvcc) {
         $cudaRoot = Split-Path -Parent (Split-Path -Parent ($nvcc.Matches[0].Groups[1].Value.Trim() -replace '/', '\'))
-        foreach ($c in (Join-Path $cudaRoot 'bin\arm64'), (Join-Path $cudaRoot 'bin')) {
+        foreach ($c in (Join-Path $cudaRoot "bin\$arch"), (Join-Path $cudaRoot 'bin')) {
             if (-not $CudaBin -and (Test-Path -LiteralPath $c -PathType Container)) { $CudaBin = $c }
         }
     }
@@ -171,7 +179,7 @@ foreach ($n in $Shipped) {
 $vcRuntime = ''
 if ($vc.Count) {
     $vcRuntime = $linker
-    Say ("  WARNING: nibbler.exe uses {0}: the user's PC needs the Visual C++ runtime (ARM64) {1} or newer; install.ps1 checks for it. A static runtime (/MT) would remove this." -f ($vc -join ', '), $linker) Yellow
+    Say ("  WARNING: nibbler.exe uses {0}: the user's PC needs the Visual C++ runtime ({2}) {1} or newer; install.ps1 checks for it. A static runtime (/MT) would remove this." -f ($vc -join ', '), $linker, $arch) Yellow
 }
 $ascii = [Text.Encoding]::ASCII.GetString($bytes)
 $hits = @([regex]::Matches($ascii, '[ -~]{0,40}' + $Private + '[ -~]{0,40}') | ForEach-Object { $_.Value })

@@ -19,13 +19,14 @@ model in 10 seconds. It speaks the OpenAI and Anthropic APIs that coding agents 
 
 The HTTP server, the chat APIs and the JSON and network code are Nibbler's. The engine (`src/nh`), the tokenizer,
 the chat format and every kernel are new. They are written for this one laptop: CUDA `sm_89` and AVX-VNNI, with no
-fallbacks. For this laptop you build it from source ([Building and running](#building-and-running)).
+fallbacks. The [releases](https://github.com/HelgeMagnusKeck/Nibbler-Nemotron-Labs-Cascade-3-30B-A3B/releases) have a
+ready-made package for it ([Building and running](#building-and-running)).
 
 The same source also builds for the **RTX Spark N1X** (Windows on Arm). There the whole model fits on the GPU, so the
 cores and PCIe have no part in it: new code at about 143 tokens a second (163 with the optional draft model), rewrites
-and edits at about 850, prompts read at 12,300 to 16,700 ([BENCHMARKS.md](BENCHMARKS.md#on-the-rtx-spark-n1x)). For it
-there is a ready-made package in the [releases](https://github.com/HelgeMagnusKeck/Nibbler-Nemotron-Labs-Cascade-3-30B-A3B/releases),
-which the [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App) installs together with the model.
+and edits at about 850, prompts read at 12,300 to 16,700 ([BENCHMARKS.md](BENCHMARKS.md#on-the-rtx-spark-n1x)). It has a
+package of its own in the releases, which the [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App) installs
+together with the model.
 
 <p align="center">
   <img src="docs/readme/stats.svg" alt="Nibbler-Cascade: Cascade-3 30B-A3B, NVIDIA's Nemotron-Labs MoE model; RTX 4070 8 GB laptop GPU (Ada, sm_89); i7-13800H, 6 P-cores + 8 E-cores, AVX-VNNI; 64 GB DDR5-5200 system memory. Speeds: 180 tok/s rewriting or editing a file; 101 tok/s writing new code; 113 tok/s thinking, then code; 6,901 tok/s reading an 8K prompt; 3.4 s reading five agent turns; 0.15 s to the first token. The checkpoint: nvidia/Nemotron-Labs-Cascade-3-30B-A3B, Xylolabs' NVFP4 build (ModelOpt): routed experts in NVFP4, the rest BF16; 31.6 B parameters, 20.9 GB checkpoint" width="100%">
@@ -264,10 +265,16 @@ reads are bit-identical.
 
 ## Building and running
 
-**On an RTX Spark N1X you need not build it.** The [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App) (0.3.13 or
-newer) sets up the server and the model: choose *Nemotron Cascade-3* in its setup. By hand, unpack
-`Nibbler-Cascade-<version>-win-arm64.zip` from the releases and follow its `INSTALL.txt`. The RTX 4070 laptop has no package
-yet.
+**You need not build it.** The [releases](https://github.com/HelgeMagnusKeck/Nibbler-Nemotron-Labs-Cascade-3-30B-A3B/releases)
+have a package for each machine: unpack it and follow its `INSTALL.txt`.
+
+- **RTX 4070 laptop:** `Nibbler-Cascade-<version>-win-x64.zip`. On another GPU, or a CPU without AVX-VNNI, the server
+  says so and ends.
+- **RTX Spark N1X:** `Nibbler-Cascade-<version>-win-arm64.zip`, or let the
+  [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App) (0.3.13 or newer) set up the server and the model: choose
+  *Nemotron Cascade-3* in its setup. The app does not run on the RTX 4070 laptop: it is for Arm64 computers.
+
+To build it yourself:
 
 ```powershell
 # the server alone: binaries in build\srv\bin

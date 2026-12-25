@@ -58,6 +58,15 @@ struct DriverVersions {
 };
 Result<DriverVersions> check_driver();
 
+#if defined(_WIN32) && !defined(NIBBLER_N1X)
+// The Cascade fork's RTX 4070 build, before its load: check_driver(), then a GPU its kernels run on (compute capability
+// 8.9) and a CPU with the instructions of its expert products (AVX2, AVX-VNNI). Without it a start elsewhere ends in a
+// CUDA error or, on a CPU without them, in an illegal instruction with no word said. Creates no context. Then the
+// process leaves Windows' power throttling, as start()'s high_qos does: without it a server without a window (a service,
+// SSH) loads in 48 s instead of 10 (2026-12-25).
+Result<void> start_laptop();
+#endif
+
 // Call once, first, before any other CUDA call of the process (check_driver() may come before it). Fails unless the
 // device is the N1X this engine is built for (compute capability 12.1, integrated, can map host memory).
 Result<DeviceInfo> start(const StartOptions& options = {});
