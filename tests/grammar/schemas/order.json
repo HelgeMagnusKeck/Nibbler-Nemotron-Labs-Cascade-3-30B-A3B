@@ -1,0 +1,321 @@
+{
+  "description": "A realistic order: nested objects, sku patterns, bounded quantities, prices in cents.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "order_id": {
+        "type": "string",
+        "pattern": "^ORD-[0-9]{6}$"
+      },
+      "customer": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "email": {
+            "type": "string",
+            "format": "email"
+          },
+          "phone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "email",
+          "phone"
+        ],
+        "additionalProperties": false
+      },
+      "items": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 50,
+        "items": {
+          "type": "object",
+          "properties": {
+            "sku": {
+              "type": "string",
+              "pattern": "^[A-Z]{2}-[0-9]{4}$"
+            },
+            "quantity": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 999
+            },
+            "unit_price": {
+              "type": "number",
+              "minimum": 0,
+              "multipleOf": 0.01
+            }
+          },
+          "required": [
+            "sku",
+            "quantity",
+            "unit_price"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "status": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "paid",
+          "shipped",
+          "delivered",
+          "cancelled"
+        ]
+      },
+      "shipping": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "street": {
+                "type": "string"
+              },
+              "city": {
+                "type": "string"
+              },
+              "postal_code": {
+                "type": "string",
+                "pattern": "^[0-9]{5}$"
+              },
+              "country": {
+                "type": "string",
+                "enum": [
+                  "DE",
+                  "AT",
+                  "CH",
+                  "US"
+                ]
+              }
+            },
+            "required": [
+              "street",
+              "city",
+              "postal_code",
+              "country"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "placed_at": {
+        "type": "string",
+        "format": "date-time"
+      },
+      "notes": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "maxLength": 500
+      }
+    },
+    "required": [
+      "order_id",
+      "customer",
+      "items",
+      "status",
+      "shipping",
+      "placed_at",
+      "notes"
+    ],
+    "additionalProperties": false
+  },
+  "valid": [
+    {
+      "order_id": "ORD-004211",
+      "customer": {
+        "name": "Erika Mustermann",
+        "email": "erika@example.de",
+        "phone": null
+      },
+      "items": [
+        {
+          "sku": "AB-1234",
+          "quantity": 2,
+          "unit_price": 19.99
+        },
+        {
+          "sku": "ZZ-0001",
+          "quantity": 999,
+          "unit_price": 0
+        }
+      ],
+      "status": "paid",
+      "shipping": {
+        "street": "Hauptstr. 1",
+        "city": "Berlin",
+        "postal_code": "10115",
+        "country": "DE"
+      },
+      "placed_at": "2026-12-22T10:15:00Z",
+      "notes": null
+    },
+    {
+      "order_id": "ORD-000000",
+      "customer": {
+        "name": "X",
+        "email": "x@y.z",
+        "phone": "+1 555 0100"
+      },
+      "items": [
+        {
+          "sku": "CD-9999",
+          "quantity": 1,
+          "unit_price": 1250.5
+        }
+      ],
+      "status": "pending",
+      "shipping": null,
+      "placed_at": "2026-01-01T00:00:00.5-08:00",
+      "notes": "Leave at the door."
+    }
+  ],
+  "invalid": [
+    {
+      "order_id": "ORD-42",
+      "customer": {
+        "name": "X",
+        "email": "x@y.z",
+        "phone": null
+      },
+      "items": [
+        {
+          "sku": "AB-1234",
+          "quantity": 1,
+          "unit_price": 1
+        }
+      ],
+      "status": "paid",
+      "shipping": null,
+      "placed_at": "2026-12-22T10:15:00Z",
+      "notes": null
+    },
+    {
+      "order_id": "ORD-000001",
+      "customer": {
+        "name": "",
+        "email": "x@y.z",
+        "phone": null
+      },
+      "items": [
+        {
+          "sku": "AB-1234",
+          "quantity": 1,
+          "unit_price": 1
+        }
+      ],
+      "status": "paid",
+      "shipping": null,
+      "placed_at": "2026-12-22T10:15:00Z",
+      "notes": null
+    },
+    {
+      "order_id": "ORD-000001",
+      "customer": {
+        "name": "X",
+        "email": "x@y.z",
+        "phone": null
+      },
+      "items": [],
+      "status": "paid",
+      "shipping": null,
+      "placed_at": "2026-12-22T10:15:00Z",
+      "notes": null
+    },
+    {
+      "order_id": "ORD-000001",
+      "customer": {
+        "name": "X",
+        "email": "x@y.z",
+        "phone": null
+      },
+      "items": [
+        {
+          "sku": "AB-1234",
+          "quantity": 0,
+          "unit_price": 1
+        }
+      ],
+      "status": "paid",
+      "shipping": null,
+      "placed_at": "2026-12-22T10:15:00Z",
+      "notes": null
+    },
+    {
+      "order_id": "ORD-000001",
+      "customer": {
+        "name": "X",
+        "email": "x@y.z",
+        "phone": null
+      },
+      "items": [
+        {
+          "sku": "AB-1234",
+          "quantity": 1,
+          "unit_price": 1.005
+        }
+      ],
+      "status": "paid",
+      "shipping": null,
+      "placed_at": "2026-12-22T10:15:00Z",
+      "notes": null
+    },
+    {
+      "order_id": "ORD-000001",
+      "customer": {
+        "name": "X",
+        "email": "x@y.z",
+        "phone": null
+      },
+      "items": [
+        {
+          "sku": "AB-1234",
+          "quantity": 1,
+          "unit_price": 1
+        }
+      ],
+      "status": "lost",
+      "shipping": null,
+      "placed_at": "2026-12-22T10:15:00Z",
+      "notes": null
+    },
+    {
+      "order_id": "ORD-000001",
+      "customer": {
+        "name": "X",
+        "email": "x@y.z",
+        "phone": null
+      },
+      "items": [
+        {
+          "sku": "AB-1234",
+          "quantity": 1,
+          "unit_price": 1
+        }
+      ],
+      "status": "paid",
+      "shipping": {
+        "street": "a",
+        "city": "b",
+        "postal_code": "1234",
+        "country": "DE"
+      },
+      "placed_at": "2026-12-22T10:15:00Z",
+      "notes": null
+    }
+  ]
+}

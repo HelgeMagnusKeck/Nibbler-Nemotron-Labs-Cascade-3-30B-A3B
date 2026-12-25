@@ -1,0 +1,93 @@
+{
+  "description": "A weather report: a nullable enum and a bounded number.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "location": {
+        "type": "string",
+        "description": "City and country e.g. Bogotá, Colombia"
+      },
+      "unit": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "enum": [
+          "F",
+          "C",
+          null
+        ],
+        "description": "Units the temperature will be returned in."
+      },
+      "value": {
+        "type": "number",
+        "minimum": -130,
+        "maximum": 130
+      }
+    },
+    "required": [
+      "location",
+      "unit",
+      "value"
+    ],
+    "additionalProperties": false
+  },
+  "valid": [
+    {
+      "location": "Bogotá, Colombia",
+      "unit": "C",
+      "value": 18.5
+    },
+    {
+      "location": "Paris",
+      "unit": null,
+      "value": -130
+    },
+    {
+      "location": "x",
+      "unit": "F",
+      "value": 130
+    },
+    {
+      "location": "",
+      "unit": "C",
+      "value": 0
+    },
+    {
+      "location": "Oslo",
+      "unit": "C",
+      "value": -0.25
+    },
+    {
+      "location": "Lima",
+      "unit": "F",
+      "value": 129.999
+    }
+  ],
+  "invalid": [
+    {
+      "location": "Paris",
+      "unit": "K",
+      "value": 1
+    },
+    {
+      "location": "Paris",
+      "unit": "C",
+      "value": 130.5
+    },
+    {
+      "location": "Paris",
+      "unit": "C",
+      "value": -131
+    },
+    {
+      "location": "Paris",
+      "value": 1
+    },
+    {
+      "location": "Paris",
+      "unit": "C",
+      "value": "18"
+    }
+  ]
+}

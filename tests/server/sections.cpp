@@ -1,0 +1,760 @@
+// sections.cpp - the server tests beyond the goldens: the status and helper routes, refusals before the engine,
+// stream details (progress, keep-alive, stop strings, caps, forced calls, errors mid-stream, raw completions),
+// cancellation, parallel requests with status polling, and curl.exe (Linux: curl) as an independent client.
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+
+#include "src/sys/linux.h"
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <filesystem>
+#include <thread>
+
+#include "src/chat/chat.h"
+#include "tests/server/check.h"
+
+namespace fp4::server::test {
+
+namespace {
+
+std::string chat_body(std::string_view user, std::string_view extra = {}) {
+    std::string b = "{\"messages\": [{\"role\": \"user\", \"content\": ";
+    std::string q;
+    json::dump(json::Value::string(user), q);
+    b += q + "}]";
+    if (!extra.empty()) b += std::string(", ") + std::string(extra);
+    return b + "}";
+}
+
+double median(std::vector<double> v) {
+    if (v.empty()) return 0;
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+}
+
+struct SectionClock {
+    const char* name;
+    double t0 = now_ms();
+    long long f0 = g_tally.fails, c0 = g_tally.checks;
+    explicit SectionClock(const char* n) : name(n) {}
+    void report(const std::string& what) const {
+        std::printf("%s: %s: %lld checks, %lld failed (%.1f s)\n", name, what.c_str(), g_tally.checks - c0,
+                    g_tally.fails - f0, (now_ms() - t0) / 1000);
+        std::fflush(stdout);
+    }
+};
+
+}  // namespace
+
+void test_routes(const text::Tokenizer& tok, const std::string& repo) {
+    SectionClock clock("routes");
+    FakeOptions fo;
+    fo.slots = 8;
+    fo.decode_tok_s = 50000;
+    ServerConfig cfg;
+    cfg.model_path = "C:/models/x";
+    Rig rig(tok, fo, cfg);
+
+    HttpResult r = rig.get("/health");
+    J h(r.body);
+    expect(r.status == 200 && h["status"].as_string() == "ok" && h["max_context"].as_int64() == 524288 &&
+               h["model"].as_string() == cfg.model_id && !h["api_key"].as_bool(),
+           "health: %d %s", r.status, r.body.c_str());
+    expect(rig.get("/api/health").status == 200, "/api/health");
+    expect(!h.root().find("memory") && !gpu::held_from_health(r.body), "health: no memory count without held_memory");
+    {
+        // A nibbler with the engine reports what it holds (gpu::held); --plan beside it on Linux reads it back
+        // (gpu::held_from_health in server_on_port) and counts it as free.
+        ServerConfig mc = cfg;
+        mc.held_memory = [] { return gpu::Held{45'000'000'000ull, 25'100'000'123ull}; };
+        Rig held(tok, fo, mc);
+        const HttpResult hr = held.get("/health");
+        const auto m = gpu::held_from_health(hr.body);
+        expect(hr.status == 200 && m && m->device == 45'000'000'000ull && m->pinned == 25'100'000'123ull,
+               "health: memory {device, pinned} as held_memory says, read back by held_from_health: %s", hr.body.c_str());
+        const auto spaced = gpu::held_from_health("{\"memory\" : { \"pinned\" :\t7, \"device\": 9 }}");
+        expect(spaced && spaced->device == 9 && spaced->pinned == 7, "held_from_health: spaces, keys in any order");
+        expect(!gpu::held_from_health("{\"memory\": {\"device\": 9}}") && !gpu::held_from_health(""),
+               "held_from_health: a field missing, or no answer: nothing");
+    }
+
+    r = rig.get("/props");
+    J p(r.body);
+    expect(r.status == 200 && p["build_info"].as_string().starts_with("basalt") && p["total_slots"].as_int64() == 8 &&
+               p["model_alias"].as_string() == cfg.model_id && !p.root().find("role") &&
+               p["default_generation_settings"]["n_ctx"].as_int64() == 524288 &&
+               p["nibbler"]["dense_w4"].is_bool() && p["nibbler"]["dense_w4"].as_bool(),
+           "props: %s", r.body.substr(0, 300).c_str());
+
+    r = rig.get("/slots");
+    J s(r.body);
+    bool rows_ok = r.status == 200 && s.root().size() == 8;
+    for (size_t i = 0; rows_ok && i < s.root().size(); ++i) {
+        const json::Value& row = s.root()[i];
+        rows_ok = row["id"].as_int64() == static_cast<int64_t>(i) && row["is_processing"].is_bool() &&
+                  row["n_ctx"].as_int64() == 524288 && row["generated"].is_integer() && row.find("reused") &&
+                  row.find("prompt_tokens") && row.find("prefill_done") && row.find("started") && row.find("tok_s") &&
+                  row.find("read_ms");
+    }
+    expect(rows_ok, "slots: %d %s", r.status, r.body.substr(0, 300).c_str());
+
+    for (const char* path : {"/v1/models", "/models"}) {
+        r = rig.get(path);
+        J m(r.body);
+        expect(r.status == 200 && m["object"].as_string() == "list" && m["data"][0]["id"].as_string() == cfg.model_id &&
+                   m["models"].size() == 1,
+               "%s: %s", path, r.body.c_str());
+    }
+    r = rig.get("/v1/models/" + cfg.model_id);
+    expect(r.status == 200 && J(r.body)["id"].as_string() == cfg.model_id, "/v1/models/<id>: %d", r.status);
+    expect(rig.get("/v1/models/other").status == 404, "/v1/models/other");
+
+    // Paths: 404, 405 with Allow, 501 for unserved families, trailing slash and query string on the chat route.
+    r = rig.get("/nope");
+    expect(r.status == 404 && J(r.body)["error"]["message"].as_string() == "not found", "GET /nope: %d %s", r.status, r.body.c_str());
+    r = rig.get("/v1/chat/completions");
+    expect(r.status == 405 && r.header("allow") == "POST", "GET chat: %d allow '%s'", r.status, r.header("allow").c_str());
+    r = rig.post("/v1/nope", "{}");
+    expect(r.status == 404 && J(r.body)["error"]["code"].as_string() == "unknown_url", "POST /v1/nope: %d %s", r.status, r.body.c_str());
+    r = rig.post("/nope", "{}");
+    expect(r.status == 404, "POST /nope: %d", r.status);
+    r = rig.post("/v1/embeddings", "{}");
+    expect(r.status == 501 && J(r.body)["error"]["code"].as_string() == "unsupported_endpoint", "embeddings: %d", r.status);
+    r = rig.post("/v1/chat/completions/?x=1", chat_body("hi fake:tokens=3", "\"reasoning_effort\": \"off\""));
+    expect(r.status == 200 && J(r.body)["choices"][0]["finish_reason"].as_string() == "stop",
+           "chat with trailing slash and query: %d %s", r.status, r.body.substr(0, 200).c_str());
+    r = request(rig.port, "HEAD", "/health");
+    expect(r.status == 200 || r.status == 0, "HEAD /health");
+    // An Authorization header is ignored without a key (LiteLLM sends "Bearer none").
+    r = rig.post("/v1/chat/completions", chat_body("hi fake:tokens=2", "\"reasoning_effort\": \"off\""),
+                 "Authorization: Bearer none\r\n");
+    expect(r.status == 200, "chat with Authorization and no key: %d", r.status);
+
+    // apply-template, tokenize, detokenize against Basalt's prompt of agent/01.
+    J g;
+    if (expect(g.load(repo + "/tests/golden/basalt/agent/01_off_call.json"), "read agent/01")) {
+        std::string body;
+        json::dump(g["request"]["body"], body);
+        r = rig.post("/apply-template", body);
+        J t(r.body);
+        expect(r.status == 200 && t["prompt"].as_string() == g["prompt"]["text"].as_string() &&
+                   t["token_count"].as_int64() == g["prompt"]["token_count"].as_int64(),
+               "apply-template: %d, %zu tokens", r.status, static_cast<size_t>(t["token_count"].as_int64()));
+    }
+    r = rig.post("/tokenize", "{\"content\": \"Say hi.<|im_end|>\"}");
+    J tk(r.body);
+    expect(r.status == 200 && tk["tokens"].size() == 4 && tk["tokens"][3].as_int64() == 248046, "tokenize: %s", r.body.c_str());
+    r = rig.post("/tokenize", "{\"content\": \"Say hi.<|im_end|>\", \"parse_special\": false}");
+    expect(r.status == 200 && J(r.body)["tokens"].size() > 4, "tokenize plain: %s", r.body.c_str());
+    r = rig.post("/detokenize", "{\"tokens\": [44240, 15131, 13]}");
+    expect(r.status == 200 && J(r.body)["content"].as_string() == "Say hi.", "detokenize: %s", r.body.c_str());
+
+    // /metrics after two requests: totals and the finished lines llmtop reads.
+    r = rig.get("/metrics");
+    J m(r.body);
+    expect(r.status == 200 && m["totals"]["requests"].as_int64() == 2 && m["totals"]["since"].is_int64() &&
+               m["totals"]["written"].as_int64() == 4 + 3 &&
+               m["requests"].size() == 2 && m["requests"][0]["slot"].is_int64() && m["requests"][0]["time"].is_number() &&
+               m["requests"][0]["duration_s"].is_number() && m["requests"][0]["output_tokens"].as_int64() == 3 &&
+               m["requests"][0].find("decode_tok_s"),
+           "metrics: %s", r.body.substr(0, 400).c_str());
+
+    // With a key: every route but /health needs it.
+    {
+        ServerConfig kc;
+        kc.api_key = "secret-key";
+        Rig keyed(tok, fo, kc);
+        expect(keyed.get("/health").status == 200, "key: /health without key");
+        expect(keyed.get("/slots").status == 401, "key: /slots without key");
+        expect(request(keyed.port, "GET", "/slots", {}, "Authorization: Bearer secret-key\r\n").status == 200, "key: bearer");
+        expect(request(keyed.port, "GET", "/slots", {}, "x-api-key: secret-key\r\n").status == 200, "key: x-api-key");
+        expect(request(keyed.port, "GET", "/slots", {}, "Authorization: Bearer wrong\r\n").status == 401, "key: wrong key");
+    }
+    clock.report("health, props, slots, models, metrics, 404/405/501, apply-template, tokenize, keys");
+}
+
+void test_errors(const text::Tokenizer& tok) {
+    SectionClock clock("errors");
+    FakeOptions fo;
+    fo.n_ctx = 4096;   // small, so that a prompt beyond it is cheap to send
+    Rig rig(tok, fo);
+    struct Case {
+        const char* what;
+        std::string body;
+        int status;
+        const char* text;   // must be in error.message
+        const char* path = "/v1/chat/completions";
+    };
+    std::string big;
+    for (int i = 0; i < 5000; ++i) big += " w" + std::to_string(i % 10);
+    const std::vector<Case> cases = {
+        {"not JSON", "{\"messages\": [}", 400, "line 1"},
+        {"not an object", "[1, 2]", 400, "send a JSON object"},
+        {"empty body", "", 400, "messages"},
+        {"no messages", "{\"model\": \"x\"}", 400, "messages"},
+        {"empty messages", "{\"messages\": []}", 400, "messages"},
+        {"unknown effort", chat_body("hi", "\"reasoning_effort\": \"banana\""), 400, "unknown reasoning effort"},
+        {"unknown effort, streamed", chat_body("hi", "\"reasoning_effort\": \"banana\", \"stream\": true"), 400, "unknown reasoning effort"},
+        {"n = 2", chat_body("hi", "\"n\": 2"), 400, "n: only 1 choice"},
+        {"max_tokens 1536.0", chat_body("hi", "\"max_tokens\": 1536.0"), 400, "max_tokens"},
+        {"max_tokens -2", chat_body("hi", "\"max_tokens\": -2"), 400, "max_tokens"},
+        {"max_tokens too large", chat_body("hi", "\"max_tokens\": 4090"), 400, "context window"},
+        {"temperature -1", chat_body("hi", "\"temperature\": -1"), 400, "temperature"},
+        {"top_p 0", chat_body("hi", "\"top_p\": 0"), 400, "top_p"},
+        {"top_k 1.5", chat_body("hi", "\"top_k\": 1.5"), 400, "top_k"},
+        {"seed text", chat_body("hi", "\"seed\": \"x\""), 400, "seed"},
+        {"stream_options not an object", chat_body("hi", "\"stream\": true, \"stream_options\": true"), 400, "stream_options"},
+        {"return_progress not a boolean", chat_body("hi", "\"return_progress\": 1"), 400, "return_progress"},
+        {"stop not text", chat_body("hi", "\"stop\": 5"), 400, "stop"},
+        {"five stops", chat_body("hi", "\"stop\": [\"a\", \"b\", \"c\", \"d\", \"e\"]"), 400, "stop"},
+        {"logprobs not a boolean", chat_body("hi", "\"logprobs\": 1"), 400, "logprobs"},
+        {"top_logprobs 21", chat_body("hi", "\"logprobs\": true, \"top_logprobs\": 21"), 400, "top_logprobs"},
+        {"logit_bias", chat_body("hi", "\"logit_bias\": {\"5\": 10}"), 400, "logit_bias"},
+        {"response_format json_schema", chat_body("hi", "\"response_format\": {\"type\": \"json_schema\"}"), 400, "response_format"},
+        {"blank model", chat_body("hi", "\"model\": \" \""), 404, "model"},
+        {"model not a string", chat_body("hi", "\"model\": 5"), 404, "model"},
+        {"unknown role", "{\"messages\": [{\"role\": \"wizard\", \"content\": \"hi\"}]}", 400, "role"},
+        {"image part", "{\"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"image_url\", \"image_url\": {\"url\": \"data:,\"}}]}]}", 400, "images"},
+        {"tool_choice required without tools", chat_body("hi", "\"tool_choice\": \"required\""), 400, ""},
+        {"tool without a name", chat_body("hi", "\"tools\": [{\"type\": \"function\", \"function\": {\"description\": \"x\"}}]"), 400, ""},
+        {"raw prompt list of two", "{\"prompt\": [\"a\", \"b\"]}", 400, "prompt", "/v1/completions"},
+        {"raw prompt missing", "{}", 400, "prompt", "/v1/completions"},
+        {"prompt beyond the context", chat_body(big), 400, "context window"},
+    };
+    std::vector<double> times;
+    for (const Case& c : cases) {
+        const HttpResult r = rig.post(c.path, c.body);
+        J b(r.body);
+        const std::string msg(b["error"]["message"].as_string());
+        expect(r.status == c.status && b.ok && !msg.empty() && msg.find(c.text) != std::string::npos,
+               "%s: HTTP %d (want %d) %s", c.what, r.status, c.status, r.body.substr(0, 200).c_str());
+        if (c.body.size() < 10000) times.push_back(r.ms);
+    }
+    const FakeEngine::Counters ec = rig.engine->counters();
+    expect(ec.submitted == 0, "refused requests reached the engine: %llu", static_cast<unsigned long long>(ec.submitted));
+    // The monitor keeps refused requests too: state error with their status.
+    J l(rig.get("/api/monitor").body);
+    expect(l["requests"].size() == cases.size() && l["requests"][0]["state"].as_string() == "error" &&
+               l["requests"][0]["http_status"].as_int64() == 400 && !l["requests"][0]["error"]["message"].as_string().empty(),
+           "monitor of refused requests: %zu records", l["requests"].size());
+    char what[160];
+    std::snprintf(what, sizeof what, "%zu refusals, none reached the engine, median %.2f ms, slowest %.2f ms (small bodies)",
+                  cases.size(), median(times), times.empty() ? 0.0 : *std::max_element(times.begin(), times.end()));
+    clock.report(what);
+}
+
+void test_stream(const text::Tokenizer& tok, const std::string& repo) {
+    SectionClock clock("stream");
+    FakeOptions fo;
+    fo.decode_tok_s = 20000;
+    fo.prompt_tok_s = 2000;   // a 1,000-token prompt takes half a second
+    fo.tokens_per_round = 4;
+    ServerConfig cfg;
+    cfg.keepalive_ms = 100;
+    Rig rig(tok, fo, cfg);
+    std::string words;
+    for (int i = 0; i < 1000; ++i) words += " w" + std::to_string(i % 10);
+
+    // Progress chunks while the prompt is read: processed grows to total; time_ms grows.
+    HttpResult r = rig.post("/v1/chat/completions",
+                            chat_body(words + " fake:tokens=4", "\"stream\": true, \"return_progress\": true, \"reasoning_effort\": \"off\""));
+    StreamReply s = read_chat_stream(r.body);
+    int progress = 0;
+    int64_t last = -1, total = -1, last_ms = -1;
+    bool monotonic = true;
+    for (size_t i = 0; i < s.chunks.size(); ++i) {
+        if (s.kinds[i] != "progress") continue;
+        J c(s.chunks[i]);
+        ++progress;
+        const int64_t p = c["prompt_progress"]["processed"].as_int64();
+        const int64_t ms = c["prompt_progress"]["time_ms"].as_int64();
+        monotonic = monotonic && p >= last && ms >= last_ms && c["choices"][0]["delta"]["content"].is_null();
+        last = p;
+        last_ms = ms;
+        total = c["prompt_progress"]["total"].as_int64();
+    }
+    expect(r.status == 200 && progress >= 3 && monotonic && last == total && total > 1000,
+           "progress: %d chunks, last %lld of %lld", progress, static_cast<long long>(last), static_cast<long long>(total));
+    expect(s.finish == "stop" && !s.usage.empty() && !s.finish_usage_null,
+           "without include_usage the finish chunk carries the usage: %s", s.usage.c_str());
+    expect(std::count(s.kinds.begin(), s.kinds.end(), "usage") == 0, "no usage chunk without include_usage");
+
+    // Silence while the prompt is read: keep-alive comments (every 100 ms here).
+    r = rig.post("/v1/chat/completions", chat_body("other" + words + " fake:tokens=4", "\"stream\": true, \"reasoning_effort\": \"off\""));
+    s = read_chat_stream(r.body);
+    expect(s.comments >= 3 && s.done, "keep-alive comments: %d", s.comments);
+
+    // Stop strings: the answer is cut before the first stop string, also across tokens; finish "stop".
+    const std::string expect_text = "Fake reply to a prompt of ";
+    for (bool stream : {false, true}) {
+        const std::string extra = std::string("\"reasoning_effort\": \"off\", \"stop\": [\"zzz\", \"a determ\"]") +
+                                  (stream ? ", \"stream\": true" : "");
+        r = rig.post("/v1/chat/completions", chat_body("stop test fake:tokens=500", extra));
+        std::string content, finish;
+        int64_t completion = 0;
+        if (stream) {
+            s = read_chat_stream(r.body);
+            content = s.content;
+            finish = s.finish;
+            completion = J(s.usage)["completion_tokens"].as_int64();
+        } else {
+            J b(r.body);
+            content = b["choices"][0]["message"]["content"].as_string();
+            finish = b["choices"][0]["finish_reason"].as_string();
+            completion = b["usage"]["completion_tokens"].as_int64();
+        }
+        expect(r.status == 200 && content.starts_with(expect_text) && content.ends_with(" tokens. This is ") &&
+                   finish == "stop" && completion < 1000,
+               "stop string (%s): '%s' finish %s, %lld tokens", stream ? "stream" : "plain", content.c_str(),
+               finish.c_str(), static_cast<long long>(completion));
+    }
+
+    // max_tokens: the cap gives "length" and exactly that many tokens.
+    r = rig.post("/v1/chat/completions", chat_body("cap fake:tokens=500", "\"reasoning_effort\": \"off\", \"max_tokens\": 7"));
+    J b(r.body);
+    expect(b["choices"][0]["finish_reason"].as_string() == "length" && b["usage"]["completion_tokens"].as_int64() == 7,
+           "max_tokens: %s", r.body.substr(0, 300).c_str());
+    // max_completion_tokens is read first.
+    r = rig.post("/v1/chat/completions",
+                 chat_body("cap fake:tokens=500", "\"reasoning_effort\": \"off\", \"max_tokens\": 9, \"max_completion_tokens\": 5"));
+    expect(J(r.body)["usage"]["completion_tokens"].as_int64() == 5, "max_completion_tokens first");
+
+    // Thinking and a tool call (the fake calls the first tool when the last turn is the user's).
+    const std::string tools =
+        "\"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"read_file\", \"description\": \"Read a file.\", "
+        "\"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}}, \"required\": [\"path\"]}}}]";
+    r = rig.post("/v1/chat/completions", chat_body("read it", tools + ", \"reasoning_effort\": \"high\""));
+    b.parse(r.body);
+    const json::Value& msg = b["choices"][0]["message"];
+    expect(b["choices"][0]["finish_reason"].as_string() == "tool_calls" && msg["content"].is_null() &&
+               msg["reasoning_content"].as_string().starts_with("The fake engine thinks") &&
+               msg["tool_calls"][0]["function"]["name"].as_string() == "read_file" &&
+               msg["tool_calls"][0]["function"]["arguments"].as_string() == "{\"path\": \"fake\"}",
+           "thinking + call: %s", r.body.substr(0, 500).c_str());
+    r = rig.post("/v1/chat/completions", chat_body("read it", tools + ", \"reasoning_effort\": \"high\", \"stream\": true, "
+                                                                      "\"stream_options\": {\"include_usage\": true}"));
+    s = read_chat_stream(r.body);
+    expect(s.finish == "tool_calls" && s.calls.size() == 1 && s.calls[0].args == "{\"path\":\"fake\"}" &&
+               s.reasoning.starts_with("The fake engine thinks") && s.content.empty() && s.finish_usage_null &&
+               s.kinds.back() == "usage",
+           "thinking + call, streamed: %s %s", s.finish.c_str(), s.calls.empty() ? "-" : s.calls[0].args.c_str());
+
+    // tool_choice named, thinking off: the server writes the opening, the model (scripted here) the rest.
+    {
+        std::string body = chat_body("read it", tools + ", \"reasoning_effort\": \"off\", \"tool_choice\": "
+                                                       "{\"type\": \"function\", \"function\": {\"name\": \"read_file\"}}");
+        J req(body);
+        chat::Encoder enc(tok);
+        chat::Prompt pr;
+        std::string err;
+        enc.encode(req.root(), pr, &err);
+        std::vector<int32_t> prompt = pr.ids, reply;
+        tok.encode_with_special(chat::Encoder::forced_opening("read_file"), prompt);
+        tok.encode_with_special("<parameter=path>\nsrc/main.cpp\n</parameter>\n</function>\n</tool_call><|im_end|>", reply);
+        rig.engine->script(prompt, reply);
+        r = rig.post("/v1/chat/completions", body);
+        J fb(r.body);
+        const json::Value& fm = fb["choices"][0]["message"];
+        expect(fb["choices"][0]["finish_reason"].as_string() == "tool_calls" &&
+                   fm["tool_calls"][0]["function"]["name"].as_string() == "read_file" &&
+                   fm["tool_calls"][0]["function"]["arguments"].as_string() == "{\"path\": \"src/main.cpp\"}" &&
+                   fb["usage"]["prompt_tokens"].as_int64() == static_cast<int64_t>(prompt.size()),
+               "forced call: %s", r.body.substr(0, 400).c_str());
+    }
+
+    // The call guard (lever 46): the model writes <tool_call> and then the name without "\n<function=" (as Qwen4 does
+    // on some prompts); the server cuts there, writes "\n<function" and the model (scripted) goes on in a second pass.
+    // NIBBLER_CALL_GUARD=0: the reply stays the unreadable text.
+    {
+        const std::string body = chat_body("read it again", tools + ", \"reasoning_effort\": \"off\"");
+        J req(body);
+        chat::Encoder enc(tok);
+        chat::Prompt pr;
+        std::string err;
+        enc.encode(req.root(), pr, &err);
+        std::vector<int32_t> prompt = pr.ids, bad, prompt2 = pr.ids, good;
+        tok.encode_with_special("<tool_call>read_file>\npath: src/main.cpp\n</parameter>\n</function>\n</tool_call><|im_end|>", bad);
+        rig.engine->script(prompt, bad);
+        tok.encode_with_special("<tool_call>", prompt2);
+        tok.encode("\n<function", prompt2);
+        tok.encode_with_special("=read_file>\n<parameter=path>\nsrc/main.cpp\n</parameter>\n</function>\n</tool_call><|im_end|>", good);
+        rig.engine->script(prompt2, good);
+        r = rig.post("/v1/chat/completions", body);
+        J gb(r.body);
+        const json::Value& gm = gb["choices"][0]["message"];
+        expect(gb["choices"][0]["finish_reason"].as_string() == "tool_calls" &&
+                   gm["tool_calls"][0]["function"]["name"].as_string() == "read_file" &&
+                   gm["tool_calls"][0]["function"]["arguments"].as_string() == "{\"path\": \"src/main.cpp\"}",
+               "call guard: %s", r.body.substr(0, 400).c_str());
+#ifdef _WIN32
+        _putenv_s("NIBBLER_CALL_GUARD", "0");
+#else
+        setenv("NIBBLER_CALL_GUARD", "0", 1);
+#endif
+        r = rig.post("/v1/chat/completions", body);
+        J ob(r.body);
+        expect(ob["choices"][0]["finish_reason"].as_string() == "stop" && !ob["choices"][0]["message"].find("tool_calls") &&
+                   ob["choices"][0]["message"]["content"].as_string().starts_with("<tool_call>read_file>"),
+               "call guard off: %s", r.body.substr(0, 400).c_str());
+#ifdef _WIN32
+        _putenv_s("NIBBLER_CALL_GUARD", "");
+#else
+        unsetenv("NIBBLER_CALL_GUARD");
+#endif
+    }
+
+    // Logprobs with made-up numbers: n alternatives per token, the written token first.
+    r = rig.post("/v1/chat/completions", chat_body("lp fake:tokens=5", "\"reasoning_effort\": \"off\", \"logprobs\": true, \"top_logprobs\": 3"));
+    b.parse(r.body);
+    const json::Value& lpc = b["choices"][0]["logprobs"]["content"];
+    bool lp_ok = lpc.size() == 5;
+    for (const json::Value& e : lpc.items())
+        lp_ok = lp_ok && e["top_logprobs"].size() == 3 && e["top_logprobs"][0]["token"].as_string() == e["token"].as_string();
+    expect(lp_ok, "logprobs: %s", r.body.substr(0, 300).c_str());
+    // The same on a raw completion (lever 46: tools/toolgate.py reads a call's second token this way); without
+    // logprobs the answer keeps its keys (the raw goldens below).
+    r = rig.post("/v1/completions", R"({"prompt": "lp fake:tokens=4", "max_tokens": 4, "logprobs": true, "top_logprobs": 2})");
+    b.parse(r.body);
+    const json::Value& lpr = b["choices"][0]["logprobs"]["content"];
+    bool lpr_ok = r.status == 200 && lpr.size() == 4;
+    for (const json::Value& e : lpr.items())
+        lpr_ok = lpr_ok && e["top_logprobs"].size() == 2 && e["top_logprobs"][0]["token"].as_string() == e["token"].as_string();
+    expect(lpr_ok, "raw logprobs: %s", r.body.substr(0, 300).c_str());
+    r = rig.post("/v1/completions", R"({"prompt": "lp fake:tokens=4", "max_tokens": 4, "logprobs": true, "top_logprobs": 2, "stream": true})");
+    expect(r.status == 200 && r.body.find("\"text_completion.chunk\"") != std::string::npos &&
+               r.body.find("\"logprobs\": {\"content\": [{\"token\"") != std::string::npos,
+           "raw logprobs, streamed: %s", r.body.substr(0, 300).c_str());
+
+    // The engine fails in the middle: an error chunk and [DONE] in a stream, a 500 without.
+    r = rig.post("/v1/chat/completions", chat_body("fail fake:fail=3 fake:tokens=50", "\"reasoning_effort\": \"off\", \"stream\": true"));
+    s = read_chat_stream(r.body);
+    expect(r.status == 200 && s.done && !s.kinds.empty() && s.kinds.back() == "error" &&
+               J(s.error)["message"].as_string().find("fake") != std::string_view::npos && s.content.size() > 0,
+           "error mid-stream: %s", s.error.c_str());
+    r = rig.post("/v1/chat/completions", chat_body("fail fake:fail=3 fake:tokens=50", "\"reasoning_effort\": \"off\""));
+    expect(r.status == 500 && J(r.body)["error"]["type"].as_string() == "server_error", "error without stream: %d", r.status);
+
+    // Raw completions: Basalt's raw/10 replayed, plain and streamed.
+    J g;
+    if (expect(g.load(repo + "/tests/golden/basalt/raw/10_chat_format.json"), "read raw/10")) {
+        std::vector<int32_t> prompt, reply;
+        for (const json::Value& v : g["prompt"]["token_ids"].items()) prompt.push_back(static_cast<int32_t>(v.as_int64()));
+        for (const json::Value& v : g["output"]["token_ids"].items()) reply.push_back(static_cast<int32_t>(v.as_int64()));
+        reply.push_back(248046);   // it ended with "stop": the end token the raw endpoint does not count
+        rig.engine->script(prompt, reply);
+        std::string body;
+        json::dump(g["request"]["body"], body);
+        r = rig.post("/v1/completions", body);
+        J rb(r.body);
+        const json::Value& gb = g["response"]["body"];
+        expect(r.status == 200 && keys(rb.root()) == keys(gb) && keys(rb["choices"][0]) == keys(gb["choices"][0]) &&
+                   rb["choices"][0]["text"].as_string() == gb["choices"][0]["text"].as_string() &&
+                   rb["choices"][0]["finish_reason"].as_string() == "stop" && dump(rb["usage"]) == dump(gb["usage"]) &&
+                   is_hex_id(rb["id"].as_string(), "cmpl-", 24) && rb["object"].as_string() == "text_completion",
+               "raw completion: %s", r.body.c_str());
+        json::dump(g["stream"]["request"]["body"], body = {});
+        r = rig.post("/v1/completions", body);
+        const Sse sse = parse_sse(r.body);
+        std::string text, glast, olast;
+        for (const std::string& d : sse.data) text += J(d)["choices"][0]["text"].as_string();
+        std::string glines;
+        for (const json::Value& l : g["stream"]["response"]["lines"].items()) glines += l.as_string();
+        const Sse gsse = parse_sse(glines);
+        J ol(sse.data.empty() ? "{}" : sse.data.back()), gl(gsse.data.empty() ? "{}" : gsse.data.back());
+        expect(sse.done && text == gb["choices"][0]["text"].as_string() && sse.data.size() == gsse.data.size() &&
+                   keys(ol["choices"][0]) == keys(gl["choices"][0]) && dump(ol["usage"]) == dump(gl["usage"]) &&
+                   ol["object"].as_string() == "text_completion.chunk",
+               "raw stream: %zu chunks (Basalt %zu), '%s'", sse.data.size(), gsse.data.size(), text.c_str());
+    }
+    clock.report("progress, keep-alive, stop strings, caps, thinking, calls, forced call, logprobs, errors, raw");
+}
+
+void test_cancel(const text::Tokenizer& tok) {
+    SectionClock clock("cancel");
+    FakeOptions fo;
+    fo.slots = 2;
+    fo.decode_tok_s = 200;   // 4 tokens a round: 20 ms rounds, like the real engine's
+    fo.tokens_per_round = 4;
+    Rig rig(tok, fo);
+    const std::string body = chat_body("long fake:tokens=100000", "\"reasoning_effort\": \"off\", \"stream\": true");
+
+    auto idle_slots = [&]() {
+        J s(rig.get("/slots").body);
+        int idle = 0;
+        for (const json::Value& row : s.root().items()) idle += row["is_processing"].as_bool() ? 0 : 1;
+        return idle;
+    };
+
+    // A client that goes away in the middle of a stream (close, then reset): the slot is free within a round or two.
+    std::vector<double> freed;
+    for (int trial = 0; trial < 6; ++trial) {
+        Stream st;
+        expect(st.open(rig.port, "POST", "/v1/chat/completions", body), "open stream");
+        // A content delta, not the role chunk's empty content: the reply is being written.
+        while (st.body().find("\"delta\": {\"content\": \"") == std::string::npos && st.pump(2000)) {
+        }
+        expect(idle_slots() == 1, "one slot busy while streaming");
+        const double t = now_ms();
+        if (trial % 2) st.reset(); else st.close();
+        double gone = -1;
+        while (now_ms() - t < 2000) {
+            if (idle_slots() == 2) {
+                gone = now_ms() - t;
+                break;
+            }
+        }
+        freed.push_back(gone);
+        expect(gone >= 0 && gone < 50, "trial %d: the slot was free after %.1f ms (limit 50)", trial, gone);
+    }
+    const FakeEngine::Counters c = rig.engine->counters();
+    expect(c.cancelled == 6, "engine cancelled %llu of 6", static_cast<unsigned long long>(c.cancelled));
+
+    // The same conversation again: the kept conversation is found (the fake keeps cancelled ones too).
+    HttpResult r = rig.post("/v1/chat/completions", chat_body("long fake:tokens=100000", "\"reasoning_effort\": \"off\", \"max_tokens\": 5"));
+    J b(r.body);
+    expect(b["usage"]["prompt_tokens_details"]["cached_tokens"].as_int64() == b["usage"]["prompt_tokens"].as_int64() - 1,
+           "after a cancel the conversation is cached: %s", dump(b["usage"]).c_str());
+
+    // A request without streaming whose client leaves; and one that waits for a slot and leaves while queued.
+    {
+        Stream a, q1, q2;
+        a.open(rig.port, "POST", "/v1/chat/completions", chat_body("plain fake:tokens=100000", "\"reasoning_effort\": \"off\""));
+        q1.open(rig.port, "POST", "/v1/chat/completions", body);
+        double t = now_ms();
+        while (idle_slots() != 0 && now_ms() - t < 2000) {
+        }
+        q2.open(rig.port, "POST", "/v1/chat/completions", body);   // no slot left: queued
+        t = now_ms();
+        int queued = 0;
+        while (now_ms() - t < 2000 && queued == 0) queued = static_cast<int>(J(rig.get("/metrics").body)["engine"]["queued"].as_int64());
+        expect(queued == 1, "a third request waits for a slot (queued %d)", queued);
+        const uint64_t before = rig.engine->counters().cancelled;
+        q2.close();
+        t = now_ms();
+        while (rig.engine->counters().cancelled == before && now_ms() - t < 2000) {
+        }
+        expect(rig.engine->counters().cancelled == before + 1, "the queued request was dropped");
+        a.close();
+        q1.reset();
+        t = now_ms();
+        while (idle_slots() != 2 && now_ms() - t < 2000) {
+        }
+        expect(idle_slots() == 2, "both slots free after the clients left");
+    }
+
+    // Stopping the server with streams running: they end, stop() returns.
+    {
+        auto rig2 = std::make_unique<Rig>(tok, fo);
+        Stream x, y;
+        x.open(rig2->port, "POST", "/v1/chat/completions", body);
+        y.open(rig2->port, "POST", "/v1/chat/completions", body);
+        x.pump(500);
+        y.pump(500);
+        const double t = now_ms();
+        rig2->server->stop(100);
+        const double took = now_ms() - t;
+        x.finish(1000);
+        expect(took < 1000, "stop() with two streams running took %.0f ms", took);
+    }
+    char what[160];
+    std::snprintf(what, sizeof what, "6 client disconnects, slot free after median %.1f ms, slowest %.1f ms; queued and plain requests; shutdown",
+                  median(freed), freed.empty() ? 0.0 : *std::max_element(freed.begin(), freed.end()));
+    clock.report(what);
+}
+
+void test_parallel(const text::Tokenizer& tok) {
+    SectionClock clock("parallel");
+    FakeOptions fo;
+    fo.slots = 4;
+    fo.decode_tok_s = 1000;
+    fo.tokens_per_round = 4;
+    fo.prompt_tok_s = 50000;
+    Rig rig(tok, fo);
+
+    // 12 streams at once on 4 slots: all answer completely and alike; /slots shows at most 4 busy.
+    constexpr int kN = 12;
+    std::vector<std::string> contents(kN);
+    std::vector<int64_t> tokens(kN, 0);
+    std::vector<std::thread> threads;
+    std::atomic<int> running{kN};
+    for (int i = 0; i < kN; ++i) {
+        threads.emplace_back([&, i] {
+            const HttpResult r = request(rig.port, "POST", "/v1/chat/completions",
+                                         chat_body("request " + std::to_string(i) + " fake:tokens=60",
+                                                   "\"reasoning_effort\": \"off\", \"stream\": true, \"stream_options\": {\"include_usage\": true}"),
+                                         {}, 30'000);
+            const StreamReply s = read_chat_stream(r.body);
+            contents[static_cast<size_t>(i)] = s.content;
+            tokens[static_cast<size_t>(i)] = J(s.usage)["completion_tokens"].as_int64();
+            --running;
+        });
+    }
+    int max_busy = 0;
+    bool started_ok = true;
+    while (running.load() > 0) {
+        J s(rig.get("/slots").body);
+        int busy = 0;
+        for (const json::Value& row : s.root().items()) {
+            if (!row["is_processing"].as_bool()) continue;
+            ++busy;
+            started_ok = started_ok && row["started"].is_number();
+        }
+        max_busy = std::max(max_busy, busy);
+#ifdef _WIN32
+        Sleep(5);
+#else
+        sys::sleep_ms(5);
+#endif
+    }
+    for (auto& t : threads) t.join();
+    int64_t sum = 0;
+    bool all_ok = true;
+    for (int i = 0; i < kN; ++i) {
+        sum += tokens[static_cast<size_t>(i)];
+        all_ok = all_ok && tokens[static_cast<size_t>(i)] == 61 && contents[static_cast<size_t>(i)].starts_with("Fake reply to a prompt");
+    }
+    expect(all_ok, "12 parallel streams complete");
+    expect(max_busy == 4 && started_ok, "at most 4 slots busy (%d), each with its start time", max_busy);
+    J m(rig.get("/metrics").body);
+    expect(m["totals"]["written"].as_int64() == sum && m["totals"]["requests"].as_int64() == kN && m["requests"].size() == 12,
+           "metrics totals: written %lld of %lld", static_cast<long long>(m["totals"]["written"].as_int64()),
+           static_cast<long long>(sum));
+
+    // Status answers while a 32K-token prompt is read and a stream runs: all from snapshots.
+    rig.engine->set_speed(1000, 16000);
+    std::string words;
+    for (int i = 0; i < 32000; ++i) words += " w";
+    Stream big;
+    big.open(rig.port, "POST", "/v1/chat/completions",
+             chat_body(words + " fake:tokens=20", "\"reasoning_effort\": \"off\", \"stream\": true, \"return_progress\": true"));
+    while (big.body().find("prompt_progress") == std::string::npos && big.pump(2000)) {
+    }
+    std::vector<double> times;
+    std::string rec_id;
+    for (int i = 0; i < 100; ++i) {
+        for (const char* path : {"/slots", "/metrics", "/api/monitor"}) {
+            const HttpResult r = rig.get(path);
+            times.push_back(r.ms);
+            if (std::string_view(path) == "/api/monitor" && rec_id.empty())
+                rec_id = std::string(J(r.body)["requests"][0]["id"].as_string());
+        }
+        const HttpResult r = rig.get("/api/monitor?id=" + rec_id);
+        times.push_back(r.ms);
+    }
+    const bool reading = big.body().find("\"delta\": {\"content\": \"") == std::string::npos;   // progress chunks carry "content": null
+    big.finish(10'000);
+    std::sort(times.begin(), times.end());
+    const double med = times[times.size() / 2], p99 = times[times.size() * 99 / 100], worst = times.back();
+    expect(reading, "the polls ran while the prompt was read");
+    expect(med < 5.0, "status answers during a 32K read: median %.2f ms (limit 5)", med);
+    char what[200];
+    std::snprintf(what, sizeof what,
+                  "12 streams on 4 slots; 400 status reads during a 32K-token read: median %.2f ms, p99 %.2f ms, slowest %.2f ms "
+                  "(new connection each)",
+                  med, p99, worst);
+    clock.report(what);
+}
+
+void test_curl(const text::Tokenizer& tok) {
+    SectionClock clock("curl");
+    FakeOptions fo;
+    fo.decode_tok_s = 5000;
+    fo.prompt_tok_s = 5e6;   // the 2 MB prompt is read in a tenth of a second
+    Rig rig(tok, fo);
+#ifdef _WIN32
+    char tmp[MAX_PATH];
+    GetTempPathA(MAX_PATH, tmp);
+    const std::string dir = std::string(tmp) + "fp4_server_tests_" + std::to_string(GetCurrentProcessId());
+#else
+    const std::string dir = (std::filesystem::temp_directory_path() / ("fp4_server_tests_" + std::to_string(getpid()))).string();
+#endif
+    std::filesystem::create_directories(dir);
+    auto write = [&](const std::string& name, const std::string& text) {
+#ifdef _WIN32
+        const std::string p = dir + "\\" + name;
+#else
+        const std::string p = dir + "/" + name;
+#endif
+        std::FILE* f = std::fopen(p.c_str(), "wb");
+        if (f) {
+            std::fwrite(text.data(), 1, text.size(), f);
+            std::fclose(f);
+        }
+        return p;
+    };
+    auto run = [&](const std::string& args) {
+#ifdef _WIN32
+        const std::string cmd = "curl.exe -s -m 20 " + args + " 2>&1";
+        std::string out;
+        std::FILE* p = _popen(cmd.c_str(), "rb");
+#else
+        const std::string cmd = "curl -s -m 20 " + args + " 2>&1";
+        std::string out;
+        std::FILE* p = popen(cmd.c_str(), "r");
+#endif
+        if (!p) return out;
+        char buf[4096];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof buf, p)) > 0) out.append(buf, n);
+#ifdef _WIN32
+        _pclose(p);
+#else
+        pclose(p);
+#endif
+        return out;
+    };
+    const std::string url = "http://127.0.0.1:" + std::to_string(rig.port);
+    const std::string stream_file = write("stream.json", chat_body("curl fake:tokens=30",
+        "\"reasoning_effort\": \"low\", \"stream\": true, \"stream_options\": {\"include_usage\": true}"));
+    const std::string plain_file = write("plain.json", chat_body("curl fake:tokens=30", "\"reasoning_effort\": \"off\""));
+
+    std::string out = run("-N -H \"Content-Type: application/json\" --data-binary @\"" + stream_file + "\" " + url + "/v1/chat/completions");
+    StreamReply s = read_chat_stream(out);
+    expect(s.done && s.well_formed && s.role_first && s.finish == "stop" && !s.reasoning.empty() &&
+               s.content.starts_with("Fake reply") && s.kinds.back() == "usage",
+           "curl stream: %s", out.substr(0, 200).c_str());
+    out = run("-0 -N -H \"Content-Type: application/json\" --data-binary @\"" + stream_file + "\" " + url + "/v1/chat/completions");
+    s = read_chat_stream(out);
+    expect(s.done && s.well_formed && s.content.starts_with("Fake reply"), "curl HTTP/1.0 stream: %s", out.substr(0, 200).c_str());
+    out = run("-H \"Content-Type: application/json\" --data-binary @\"" + plain_file + "\" " + url + "/v1/chat/completions");
+    J b(out);
+    expect(b.ok && b["choices"][0]["message"]["content"].as_string().starts_with("Fake reply") &&
+               b["usage"]["completion_tokens"].as_int64() == 31,
+           "curl plain: %s", out.substr(0, 200).c_str());
+    out = run(url + "/health");
+    expect(J(out)["status"].as_string() == "ok", "curl health: %s", out.c_str());
+    // A 2 MB body (about 370K tokens, inside the 512K context): curl sends Expect: 100-continue, which must be
+    // answered at once.
+    std::string big = "x";
+    while (big.size() < 2'000'000) big += " lorem ipsum dolor sit amet";
+    const std::string big_file = write("big.json", chat_body(big + " fake:tokens=3", "\"reasoning_effort\": \"off\", \"max_tokens\": 4"));
+    const double t = now_ms();
+    out = run("-H \"Content-Type: application/json\" --data-binary @\"" + big_file + "\" " + url + "/v1/chat/completions");
+    const double took = now_ms() - t;
+    J bb(out);
+    expect(bb.ok && bb["usage"]["completion_tokens"].as_int64() == 4 && bb["usage"]["prompt_tokens"].as_int64() > 100000,
+           "curl 2 MB body: %s", out.substr(0, 200).c_str());
+    // An aborted stream: curl's time limit closes it; the slot is freed.
+    out = run("-m 1 -N -H \"Content-Type: application/json\" --data-binary @\"" +
+              write("long.json", chat_body("curl long fake:tokens=100000", "\"reasoning_effort\": \"off\", \"stream\": true")) +
+              "\" " + url + "/v1/chat/completions");
+    double w = now_ms();
+    bool freed = false;
+    while (now_ms() - w < 2000 && !freed) {
+        J sl(rig.get("/slots").body);
+        freed = true;
+        for (const json::Value& row : sl.root().items()) freed = freed && !row["is_processing"].as_bool();
+    }
+    expect(freed && out.find("\"content\"") != std::string::npos, "curl aborted stream: slot freed");
+    std::filesystem::remove_all(dir);
+    char what[160];
+    std::snprintf(what, sizeof what, "stream (HTTP/1.1 and 1.0), plain, health, 2 MB body with 100-continue (%.0f ms), aborted stream", took);
+    clock.report(what);
+}
+
+}  // namespace fp4::server::test

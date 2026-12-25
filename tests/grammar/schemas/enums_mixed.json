@@ -1,0 +1,264 @@
+{
+  "description": "enum and const of every kind, filtered by type and the other keywords.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "color": {
+        "enum": [
+          "red",
+          "green",
+          "blue"
+        ]
+      },
+      "level": {
+        "enum": [
+          1,
+          2,
+          3,
+          "max",
+          null,
+          true
+        ]
+      },
+      "fixed": {
+        "const": "v1"
+      },
+      "answer": {
+        "type": "integer",
+        "enum": [
+          1,
+          2.0,
+          3.5,
+          "x"
+        ]
+      },
+      "ratio": {
+        "const": 0.5
+      },
+      "pair": {
+        "enum": [
+          [
+            1,
+            2
+          ],
+          {
+            "a": null
+          }
+        ]
+      },
+      "tag": {
+        "type": "string",
+        "enum": [
+          "a",
+          "bb",
+          "ccc"
+        ],
+        "maxLength": 2
+      },
+      "quote": {
+        "enum": [
+          "say \"hi\"",
+          "back\\slash",
+          "tab\there",
+          "ünï"
+        ]
+      }
+    },
+    "required": [
+      "color",
+      "level",
+      "fixed",
+      "answer",
+      "ratio",
+      "pair",
+      "tag",
+      "quote"
+    ],
+    "additionalProperties": false
+  },
+  "valid": [
+    {
+      "color": "red",
+      "level": 1,
+      "fixed": "v1",
+      "answer": 1,
+      "ratio": 0.5,
+      "pair": [
+        1,
+        2
+      ],
+      "tag": "a",
+      "quote": "say \"hi\""
+    },
+    {
+      "color": "blue",
+      "level": null,
+      "fixed": "v1",
+      "answer": 2.0,
+      "ratio": 0.5,
+      "pair": {
+        "a": null
+      },
+      "tag": "bb",
+      "quote": "ünï"
+    },
+    {
+      "color": "green",
+      "level": "max",
+      "fixed": "v1",
+      "answer": 1,
+      "ratio": 0.5,
+      "pair": [
+        1,
+        2
+      ],
+      "tag": "a",
+      "quote": "tab\there"
+    },
+    {
+      "color": "green",
+      "level": true,
+      "fixed": "v1",
+      "answer": 1,
+      "ratio": 0.5,
+      "pair": [
+        1,
+        2
+      ],
+      "tag": "a",
+      "quote": "back\\slash"
+    }
+  ],
+  "invalid": [
+    {
+      "color": "yellow",
+      "level": 1,
+      "fixed": "v1",
+      "answer": 1,
+      "ratio": 0.5,
+      "pair": [
+        1,
+        2
+      ],
+      "tag": "a",
+      "quote": "ünï"
+    },
+    {
+      "color": "red",
+      "level": 4,
+      "fixed": "v1",
+      "answer": 1,
+      "ratio": 0.5,
+      "pair": [
+        1,
+        2
+      ],
+      "tag": "a",
+      "quote": "ünï"
+    },
+    {
+      "color": "red",
+      "level": false,
+      "fixed": "v1",
+      "answer": 1,
+      "ratio": 0.5,
+      "pair": [
+        1,
+        2
+      ],
+      "tag": "a",
+      "quote": "ünï"
+    },
+    {
+      "color": "red",
+      "level": 1,
+      "fixed": "v2",
+      "answer": 1,
+      "ratio": 0.5,
+      "pair": [
+        1,
+        2
+      ],
+      "tag": "a",
+      "quote": "ünï"
+    },
+    {
+      "color": "red",
+      "level": 1,
+      "fixed": "v1",
+      "answer": 3.5,
+      "ratio": 0.5,
+      "pair": [
+        1,
+        2
+      ],
+      "tag": "a",
+      "quote": "ünï"
+    },
+    {
+      "color": "red",
+      "level": 1,
+      "fixed": "v1",
+      "answer": "x",
+      "ratio": 0.5,
+      "pair": [
+        1,
+        2
+      ],
+      "tag": "a",
+      "quote": "ünï"
+    },
+    {
+      "color": "red",
+      "level": 1,
+      "fixed": "v1",
+      "answer": 1,
+      "ratio": 1,
+      "pair": [
+        1,
+        2
+      ],
+      "tag": "a",
+      "quote": "ünï"
+    },
+    {
+      "color": "red",
+      "level": 1,
+      "fixed": "v1",
+      "answer": 1,
+      "ratio": 0.5,
+      "pair": [
+        2,
+        1
+      ],
+      "tag": "a",
+      "quote": "ünï"
+    },
+    {
+      "color": "red",
+      "level": 1,
+      "fixed": "v1",
+      "answer": 1,
+      "ratio": 0.5,
+      "pair": [
+        1,
+        2
+      ],
+      "tag": "ccc",
+      "quote": "ünï"
+    },
+    {
+      "color": "red",
+      "level": 1,
+      "fixed": "v1",
+      "answer": 1,
+      "ratio": 0.5,
+      "pair": [
+        1,
+        2
+      ],
+      "tag": "a",
+      "quote": "say hi"
+    }
+  ]
+}

@@ -1,0 +1,79 @@
+{
+  "description": "OpenAI structured outputs guide: a linked list through a recursive $defs entry.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "linked_list": {
+        "$ref": "#/$defs/linked_list_node"
+      }
+    },
+    "$defs": {
+      "linked_list_node": {
+        "type": "object",
+        "properties": {
+          "value": {
+            "type": "number"
+          },
+          "next": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/linked_list_node"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "next",
+          "value"
+        ]
+      }
+    },
+    "additionalProperties": false,
+    "required": [
+      "linked_list"
+    ]
+  },
+  "valid": [
+    {
+      "linked_list": {
+        "value": 1,
+        "next": {
+          "value": 2,
+          "next": {
+            "value": 3,
+            "next": null
+          }
+        }
+      }
+    },
+    {
+      "linked_list": {
+        "value": -1.5,
+        "next": null
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "linked_list": {
+        "value": 1
+      }
+    },
+    {
+      "linked_list": {
+        "value": 1,
+        "next": {
+          "value": "2",
+          "next": null
+        }
+      }
+    },
+    {
+      "linked_list": null
+    }
+  ]
+}

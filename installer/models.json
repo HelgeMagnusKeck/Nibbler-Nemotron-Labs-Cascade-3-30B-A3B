@@ -1,0 +1,210 @@
+{
+  "about": "The files the Nibbler server needs, by folder under <install>\\models. install.ps1 downloads each from https://huggingface.co/<repo>/resolve/<commit>/<path> (or takes it from -Source or, for \"bundled\", from the zip's models folder) and checks its size and sha256. \"sha256Also\" (optional) lists other sha256 values a file may have: another known version of it that serves the same (NVIDIA's later upload of shard 4, whose only changes are the MTP tensors, which the server does not load); a file with one of them is kept, but downloads still fetch the pinned commit.",
+  "format": 1,
+  "files": [
+    {
+      "dir": "qwen4-nvfp4",
+      "name": "config.json",
+      "size": 26082,
+      "sha256": "1066b73057d266cc59c722ba2c0372f79c9928e9a0b95d15c91bdf78e9ad4e79",
+      "source": {
+        "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
+        "commit": "8e5a3e908c39c939720386f56dccabdcc4da79d1",
+        "path": "config.json"
+      }
+    },
+    {
+      "dir": "qwen4-nvfp4",
+      "name": "tiktoken.model",
+      "size": 4827458,
+      "sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+      "source": {
+        "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
+        "commit": "8e5a3e908c39c939720386f56dccabdcc4da79d1",
+        "path": "tiktoken.model"
+      }
+    },
+    {
+      "dir": "qwen4-nvfp4",
+      "name": "tokenizer_config.json",
+      "size": 7334,
+      "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+      "source": {
+        "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
+        "commit": "8e5a3e908c39c939720386f56dccabdcc4da79d1",
+        "path": "tokenizer_config.json"
+      }
+    },
+    {
+      "dir": "qwen4-nvfp4",
+      "name": "model-00001-of-00004.safetensors",
+      "size": 20480479940,
+      "sha256": "18e032207305f8b8c5f544c29edc2d9d239d0aa043a46d50b7ce3529690307d7",
+      "source": {
+        "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
+        "commit": "8e5a3e908c39c939720386f56dccabdcc4da79d1",
+        "path": "model-00001-of-00004.safetensors"
+      }
+    },
+    {
+      "dir": "qwen4-nvfp4",
+      "name": "model-00002-of-00004.safetensors",
+      "size": 10006116632,
+      "sha256": "861eff72c0a56f389155d972b44a24337f25bff458db29ab03739c0a418c2d27",
+      "source": {
+        "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
+        "commit": "8e5a3e908c39c939720386f56dccabdcc4da79d1",
+        "path": "model-00002-of-00004.safetensors"
+      }
+    },
+    {
+      "dir": "qwen4-nvfp4",
+      "name": "model-00003-of-00004.safetensors",
+      "size": 10007327728,
+      "sha256": "b5ae34bb832c9dce29e84f21fff93959dbf67bb6e5c7e595cecbca303c625a7e",
+      "source": {
+        "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
+        "commit": "8e5a3e908c39c939720386f56dccabdcc4da79d1",
+        "path": "model-00003-of-00004.safetensors"
+      }
+    },
+    {
+      "dir": "qwen4-nvfp4",
+      "name": "model-00004-of-00004.safetensors",
+      "size": 6384025288,
+      "sha256": "3096b3b6ce39b9752dd2edb86e92d2edfc54dae96f70724c32bbf5164c81230f",
+      "sha256Also": ["0fb81e2c2937cf96bd6a0a45b764cd842b9db8c413aeb9cacd5d773e724a8b33"],
+      "source": {
+        "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
+        "commit": "8e5a3e908c39c939720386f56dccabdcc4da79d1",
+        "path": "model-00004-of-00004.safetensors"
+      }
+    },
+    {
+      "dir": "dflash2",
+      "name": "config.json",
+      "size": 2072,
+      "sha256": "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f",
+      "source": {
+        "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+        "commit": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+        "path": "config.json"
+      }
+    },
+    {
+      "dir": "dflash2",
+      "name": "model.safetensors",
+      "size": 790326352,
+      "sha256": "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d",
+      "source": {
+        "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+        "commit": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+        "path": "model.safetensors"
+      }
+    },
+    {
+      "dir": "w4",
+      "name": "dense-nvfp4.safetensors",
+      "size": 764667344,
+      "sha256": "7c48f3905f74ca8b83eb083b028b1a5b640f305d33f3d1b35b853142af11ef3b",
+      "source": {
+        "repo": "HelgeKeck/Qwen4-35B-A3B-NVFP4-Nibbler",
+        "commit": "2651e836a34cc5db1891e5e11b150852f10417a7",
+        "path": "dense-nvfp4.safetensors"
+      }
+    }
+  ],
+  "checkpoints": {
+    "about": "The quantized checkpoint in models\\<dir>: NVIDIA's, the one Nibbler supports. \"files\" above lists it too, for installers that know no \"checkpoints\"; an installer that does replaces every file of <dir> in \"files\" with the files of the choice it takes (here the only one, \"default\").",
+    "dir": "qwen4-nvfp4",
+    "default": "nvidia",
+    "choices": [
+      {
+        "id": "nvidia",
+        "name": "NVIDIA",
+        "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
+        "detail": "NVIDIA's own quantization with Model Optimizer, from the official Qwen4-35B-A3B.",
+        "files": [
+          {
+            "dir": "qwen4-nvfp4",
+            "name": "config.json",
+            "size": 26082,
+            "sha256": "1066b73057d266cc59c722ba2c0372f79c9928e9a0b95d15c91bdf78e9ad4e79",
+            "source": {
+              "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
+              "commit": "8e5a3e908c39c939720386f56dccabdcc4da79d1",
+              "path": "config.json"
+            }
+          },
+          {
+            "dir": "qwen4-nvfp4",
+            "name": "tiktoken.model",
+            "size": 4827458,
+            "sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+            "source": {
+              "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
+              "commit": "8e5a3e908c39c939720386f56dccabdcc4da79d1",
+              "path": "tiktoken.model"
+            }
+          },
+          {
+            "dir": "qwen4-nvfp4",
+            "name": "tokenizer_config.json",
+            "size": 7334,
+            "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+            "source": {
+              "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
+              "commit": "8e5a3e908c39c939720386f56dccabdcc4da79d1",
+              "path": "tokenizer_config.json"
+            }
+          },
+          {
+            "dir": "qwen4-nvfp4",
+            "name": "model-00001-of-00004.safetensors",
+            "size": 20480479940,
+            "sha256": "18e032207305f8b8c5f544c29edc2d9d239d0aa043a46d50b7ce3529690307d7",
+            "source": {
+              "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
+              "commit": "8e5a3e908c39c939720386f56dccabdcc4da79d1",
+              "path": "model-00001-of-00004.safetensors"
+            }
+          },
+          {
+            "dir": "qwen4-nvfp4",
+            "name": "model-00002-of-00004.safetensors",
+            "size": 10006116632,
+            "sha256": "861eff72c0a56f389155d972b44a24337f25bff458db29ab03739c0a418c2d27",
+            "source": {
+              "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
+              "commit": "8e5a3e908c39c939720386f56dccabdcc4da79d1",
+              "path": "model-00002-of-00004.safetensors"
+            }
+          },
+          {
+            "dir": "qwen4-nvfp4",
+            "name": "model-00003-of-00004.safetensors",
+            "size": 10007327728,
+            "sha256": "b5ae34bb832c9dce29e84f21fff93959dbf67bb6e5c7e595cecbca303c625a7e",
+            "source": {
+              "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
+              "commit": "8e5a3e908c39c939720386f56dccabdcc4da79d1",
+              "path": "model-00003-of-00004.safetensors"
+            }
+          },
+          {
+            "dir": "qwen4-nvfp4",
+            "name": "model-00004-of-00004.safetensors",
+            "size": 6384025288,
+            "sha256": "3096b3b6ce39b9752dd2edb86e92d2edfc54dae96f70724c32bbf5164c81230f",
+            "sha256Also": ["0fb81e2c2937cf96bd6a0a45b764cd842b9db8c413aeb9cacd5d773e724a8b33"],
+            "source": {
+              "repo": "nvidia/Qwen4-35B-A3B-NVFP4",
+              "commit": "8e5a3e908c39c939720386f56dccabdcc4da79d1",
+              "path": "model-00004-of-00004.safetensors"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

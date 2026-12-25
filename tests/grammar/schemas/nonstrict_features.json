@@ -1,0 +1,84 @@
+{
+  "description": "Keywords the compiler cannot write, compiled without strict: the grammar is looser there.",
+  "strict": false,
+  "schema": {
+    "type": "object",
+    "properties": {
+      "a": {
+        "type": "string",
+        "not": {
+          "const": "x"
+        }
+      },
+      "b": {
+        "type": "array",
+        "items": {
+          "type": "integer"
+        },
+        "uniqueItems": true,
+        "contains": {
+          "const": 1
+        }
+      },
+      "c": {
+        "type": "string",
+        "format": "idn-email"
+      },
+      "d": {
+        "type": "integer",
+        "multipleOf": 0.3
+      },
+      "e": {
+        "type": "object",
+        "patternProperties": {
+          "^x": {
+            "type": "integer"
+          }
+        }
+      },
+      "f": {
+        "type": "string",
+        "pattern": "(?=a)a"
+      }
+    },
+    "required": [
+      "a"
+    ],
+    "additionalProperties": false
+  },
+  "valid": [
+    {
+      "a": "y"
+    },
+    {
+      "a": "y",
+      "b": [
+        1,
+        2
+      ],
+      "c": "ü@ü.de",
+      "d": 3,
+      "e": {
+        "x1": 1,
+        "y": "z"
+      },
+      "f": "a"
+    }
+  ],
+  "invalid": [
+    {
+      "b": [
+        1
+      ]
+    },
+    {
+      "a": 1
+    },
+    {
+      "a": "y",
+      "b": [
+        "1"
+      ]
+    }
+  ]
+}

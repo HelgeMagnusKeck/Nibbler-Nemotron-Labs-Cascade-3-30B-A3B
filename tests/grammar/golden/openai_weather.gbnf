@@ -1,0 +1,11 @@
+json-u ::= [0-9A-CEFa-cef] [0-9A-Fa-f] [0-9A-Fa-f] [0-9A-Fa-f] | [Dd] [0-7] [0-9A-Fa-f] [0-9A-Fa-f] | [Dd] [89ABab] [0-9A-Fa-f] [0-9A-Fa-f] "\\u" [Dd] [C-Fc-f] [0-9A-Fa-f] [0-9A-Fa-f]
+json-esc ::= "\\" (["/\\bfnrt] | "u" json-u)
+json-char ::= [^\x00-\x1F"\\] | json-esc
+json-string ::= "\"" json-char* "\""
+json-ws ::= ("\n" [\x09 ]{0,40} | " ")?
+json-kv ::= "\"location\"" ":" json-ws json-string
+json-kv-2 ::= "\"unit\"" ":" json-ws ("\"F\"" | "\"C\"" | "null")
+json-num ::= "0" ("." [0-9]+)? | ([1-9] | [1-9] [0-9] | "1" [0-2] [0-9]) ("." [0-9]+)? | "130" ("." "0"+)? | "-" ("0" "." "0"* [1-9] [0-9]* | ([1-9] | [1-9] [0-9] | "1" [0-2] [0-9]) ("." [0-9]+)? | "130" ("." "0"+)?)
+json-kv-3 ::= "\"value\"" ":" json-ws json-num
+json-obj ::= "{" json-ws json-kv "," json-ws json-kv-2 "," json-ws json-kv-3 json-ws "}"
+json ::= json-obj

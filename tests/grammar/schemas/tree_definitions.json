@@ -1,0 +1,131 @@
+{
+  "description": "A file tree through draft-07 definitions, the root itself a $ref.",
+  "schema": {
+    "definitions": {
+      "node": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "children": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/node"
+            },
+            "maxItems": 8
+          }
+        },
+        "required": [
+          "name",
+          "size",
+          "children"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "$ref": "#/definitions/node"
+  },
+  "valid": [
+    {
+      "name": "src",
+      "size": 0,
+      "children": [
+        {
+          "name": "main.cpp",
+          "size": 1024,
+          "children": []
+        },
+        {
+          "name": "lib",
+          "size": 0,
+          "children": [
+            {
+              "name": "a.h",
+              "size": 12,
+              "children": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "x",
+      "size": 99999999999,
+      "children": []
+    }
+  ],
+  "invalid": [
+    {
+      "name": "",
+      "size": 0,
+      "children": []
+    },
+    {
+      "name": "a",
+      "size": -1,
+      "children": []
+    },
+    {
+      "name": "a",
+      "size": 1.5,
+      "children": []
+    },
+    {
+      "name": "a",
+      "size": 1,
+      "children": [
+        {
+          "name": "b",
+          "size": 1,
+          "children": []
+        },
+        {
+          "name": "b",
+          "size": 1,
+          "children": []
+        },
+        {
+          "name": "b",
+          "size": 1,
+          "children": []
+        },
+        {
+          "name": "b",
+          "size": 1,
+          "children": []
+        },
+        {
+          "name": "b",
+          "size": 1,
+          "children": []
+        },
+        {
+          "name": "b",
+          "size": 1,
+          "children": []
+        },
+        {
+          "name": "b",
+          "size": 1,
+          "children": []
+        },
+        {
+          "name": "b",
+          "size": 1,
+          "children": []
+        },
+        {
+          "name": "b",
+          "size": 1,
+          "children": []
+        }
+      ]
+    }
+  ]
+}

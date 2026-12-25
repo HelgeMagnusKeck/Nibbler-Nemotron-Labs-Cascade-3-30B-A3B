@@ -1,0 +1,76 @@
+{
+  "description": "String lengths in code points, alone and beside patterns.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "short": {
+        "type": "string",
+        "maxLength": 5
+      },
+      "exact": {
+        "type": "string",
+        "minLength": 3,
+        "maxLength": 3
+      },
+      "long_enough": {
+        "type": "string",
+        "minLength": 2
+      },
+      "code": {
+        "type": "string",
+        "minLength": 2,
+        "maxLength": 4,
+        "pattern": "^[a-z]+$"
+      },
+      "prefixed": {
+        "type": "string",
+        "maxLength": 6,
+        "pattern": "^id-[0-9]*$"
+      }
+    },
+    "required": [],
+    "additionalProperties": false
+  },
+  "valid": [
+    {
+      "short": "",
+      "exact": "abc",
+      "long_enough": "ab",
+      "code": "ab",
+      "prefixed": "id-"
+    },
+    {
+      "short": "ü😀\"\\\n",
+      "exact": "😀😀😀",
+      "long_enough": "a very long string indeed",
+      "code": "abcd",
+      "prefixed": "id-123"
+    }
+  ],
+  "invalid": [
+    {
+      "short": "123456"
+    },
+    {
+      "exact": "ab"
+    },
+    {
+      "exact": "abcd"
+    },
+    {
+      "long_enough": "a"
+    },
+    {
+      "code": "a"
+    },
+    {
+      "code": "abcde"
+    },
+    {
+      "code": "AB"
+    },
+    {
+      "prefixed": "id-1234"
+    }
+  ]
+}

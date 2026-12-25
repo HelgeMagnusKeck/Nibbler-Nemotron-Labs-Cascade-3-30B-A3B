@@ -1,0 +1,11 @@
+# Paths export.ps1 leaves out of the public copy, in .gitignore syntax (from the repository root; a trailing / is a
+# folder, * stays inside one folder, **/ is any number of folders). The copy's .gitignore gets them too. Research
+# notes, design records and the agents' instructions stay on the private server; code, READMEs, install and release
+# documents go out. The tensor tables under docs/spec/ stay: tests read them.
+/AGENTS.md
+/docs/LEVERS.md
+/docs/design/
+/docs/research/
+/docs/spec/*.md
+/lab/**/README.md
+/src/nh/LEVERS.md

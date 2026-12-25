@@ -1,0 +1,30 @@
+{
+  "description": "type object alone: any JSON object (response_format json_object).",
+  "schema": {
+    "type": "object"
+  },
+  "valid": [
+    {},
+    {
+      "a": 1
+    },
+    {
+      "nested": {
+        "list": [
+          1,
+          2,
+          {
+            "x": "y"
+          }
+        ]
+      },
+      "z": null
+    }
+  ],
+  "invalid": [
+    [],
+    "x",
+    1,
+    null
+  ]
+}

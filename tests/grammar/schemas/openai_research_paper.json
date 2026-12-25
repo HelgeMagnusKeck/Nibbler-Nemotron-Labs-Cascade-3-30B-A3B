@@ -1,0 +1,74 @@
+{
+  "description": "OpenAI structured outputs guide: research paper extraction.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "title": {
+        "type": "string"
+      },
+      "authors": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "abstract": {
+        "type": "string"
+      },
+      "keywords": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "required": [
+      "title",
+      "authors",
+      "abstract",
+      "keywords"
+    ],
+    "additionalProperties": false
+  },
+  "valid": [
+    {
+      "title": "Attention Is All You Need",
+      "authors": [
+        "A. Vaswani",
+        "N. Shazeer"
+      ],
+      "abstract": "The dominant sequence transduction models...",
+      "keywords": [
+        "transformer",
+        "attention"
+      ]
+    },
+    {
+      "title": "",
+      "authors": [],
+      "abstract": "",
+      "keywords": []
+    }
+  ],
+  "invalid": [
+    {
+      "title": "T",
+      "authors": "A",
+      "abstract": "",
+      "keywords": []
+    },
+    {
+      "title": "T",
+      "authors": [
+        1
+      ],
+      "abstract": "",
+      "keywords": []
+    },
+    {
+      "title": "T",
+      "authors": [],
+      "abstract": ""
+    }
+  ]
+}

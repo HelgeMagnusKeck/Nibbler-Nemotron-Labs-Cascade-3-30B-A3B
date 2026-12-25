@@ -1,0 +1,9 @@
+json-number ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? ([Ee] [+\x2D]? [0-9]{1,2})?
+json-ws ::= ("\n" [\x09 ]{0,40} | " ")?
+json-kv ::= "\"value\"" ":" json-ws json-number
+json-kv-2 ::= "\"next\"" ":" json-ws (json-linked_list_node | "null")
+json-obj ::= "{" json-ws json-kv "," json-ws json-kv-2 json-ws "}"
+json-linked_list_node ::= json-obj
+json-kv-3 ::= "\"linked_list\"" ":" json-ws json-linked_list_node
+json-obj-2 ::= "{" json-ws json-kv-3 json-ws "}"
+json ::= json-obj-2

@@ -1,0 +1,12 @@
+json-u ::= [0-9A-CEFa-cef] [0-9A-Fa-f] [0-9A-Fa-f] [0-9A-Fa-f] | [Dd] [0-7] [0-9A-Fa-f] [0-9A-Fa-f] | [Dd] [89ABab] [0-9A-Fa-f] [0-9A-Fa-f] "\\u" [Dd] [C-Fc-f] [0-9A-Fa-f] [0-9A-Fa-f]
+json-esc ::= "\\" (["/\\bfnrt] | "u" json-u)
+json-char ::= [^\x00-\x1F"\\] | json-esc
+json-string ::= "\"" json-char* "\""
+json-ws ::= ("\n" [\x09 ]{0,40} | " ")?
+json-kv ::= "\"name\"" ":" json-ws json-string
+json-str ::= "\"" "@" [0-9A-Z_a-z]+ "\""
+json-kv-2 ::= "\"username\"" ":" json-ws json-str
+json-str-2 ::= "\"" [!#-'*+\x2D/-9=?A-Z\x5E-~]+ ("." [!#-'*+\x2D/-9=?A-Z\x5E-~]+)* "@" [0-9A-Za-z] ([\x2D0-9A-Za-z]{0,61} [0-9A-Za-z])? ("." [0-9A-Za-z] ([\x2D0-9A-Za-z]{0,28} [0-9A-Za-z])?){0,6} "\""
+json-kv-3 ::= "\"email\"" ":" json-ws json-str-2
+json-obj ::= "{" json-ws json-kv "," json-ws json-kv-2 "," json-ws json-kv-3 json-ws "}"
+json ::= json-obj

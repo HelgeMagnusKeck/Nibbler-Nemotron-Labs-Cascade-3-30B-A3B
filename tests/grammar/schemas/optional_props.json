@@ -1,0 +1,105 @@
+{
+  "description": "Optional properties and additional ones (absent, a schema), keys after the declared ones.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "id": {
+        "type": "string"
+      },
+      "meta": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": {
+          "type": "integer"
+        }
+      },
+      "flags": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "boolean"
+        }
+      },
+      "note": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "id"
+    ]
+  },
+  "valid": [
+    {
+      "id": "a"
+    },
+    {
+      "id": "a",
+      "note": "n"
+    },
+    {
+      "id": "a",
+      "meta": {
+        "source": "s",
+        "count": 3,
+        "x": -1
+      },
+      "flags": {
+        "on": true,
+        "off": false
+      },
+      "note": "",
+      "extra": [
+        1,
+        {
+          "y": null
+        }
+      ],
+      "another": "z"
+    },
+    {
+      "id": "a",
+      "meta": {},
+      "flags": {}
+    },
+    {
+      "id": "a",
+      "ids": 1
+    },
+    {
+      "id": "a",
+      "i": 2,
+      "notes": 3,
+      "": 4,
+      "nöte": 5,
+      "quote\"key": 6
+    }
+  ],
+  "invalid": [
+    {},
+    {
+      "id": 1
+    },
+    {
+      "id": "a",
+      "meta": {
+        "source": "s",
+        "count": "3"
+      }
+    },
+    {
+      "id": "a",
+      "flags": {
+        "on": 1
+      }
+    },
+    {
+      "id": "a",
+      "meta": {
+        "source": 5
+      }
+    }
+  ]
+}

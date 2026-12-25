@@ -1,0 +1,25 @@
+# Held-out prompts for measuring a hot id ranking (tools/hot_vocab.py gen + cover): the app's three new-code, three
+# think-then-code (a line starting with "think: " runs with thinking on) and four free prose tests (tools/appbench.py),
+# five more of batch_probe's tasks and four more. None is in tools/hot_vocab_prompts.txt, which builds the ranking.
+Write a header-only C++20 class template: a thread-safe LRU cache whose entries also expire after a TTL (std::chrono). Include doc comments, then a few GoogleTest tests.
+Write a C# 12 class: a thread-safe LRU cache whose entries also expire after a TTL (TimeProvider). Include XML doc comments, then a few xUnit tests.
+Write an ES2023 JavaScript module for Node 22: an LRU cache whose entries also expire after a TTL, with getOrLoad(key, loader) that runs the loader only once for concurrent calls. Include JSDoc comments, then a few node:test tests.
+Write a Python function that merges overlapping time intervals, with type hints, docstrings and pytest tests.
+Write a short story of about 800 words about a lighthouse keeper who finds a message in a bottle that is addressed to them. Literary style, no title.
+Write an essay of about 800 words on why cities should plant more trees. Use clear paragraphs and a short conclusion.
+Explain to a curious 14-year-old how a refrigerator keeps food cold. About 600 words, friendly tone, no bullet lists.
+Write a polite but firm letter to a landlord asking for a broken heating system to be repaired within a week. About 400 words.
+Explain how a compiler turns source code into machine code, for a beginner, in about 500 words.
+Write a short story about a violinist who loses her hearing and plays one last concert. About 600 words.
+think: Implement a lock-free single-producer/single-consumer ring buffer in C++20 with try_push/try_pop and correct memory ordering. Explain the memory ordering briefly, then give the code.
+think: Implement a lock-free single-producer/single-consumer ring buffer in C# 12 with TryEnqueue/TryDequeue and correct memory ordering (Volatile, Interlocked). Explain the memory ordering briefly, then give the code.
+think: Implement a lock-free single-producer/single-consumer ring buffer in JavaScript over a SharedArrayBuffer shared by the main thread and a worker, with tryPush/tryPop and correct memory ordering (Atomics). Explain the memory ordering briefly, then give the code.
+Write a Python 3.12 module: a token-bucket rate limiter usable from asyncio and from threads, with type hints and docstrings, then a few pytest tests.
+Write a Rust library crate: a bounded multi-producer multi-consumer queue built on Mutex and Condvar, with doc comments, then a few unit tests.
+Write a Go package: a worker pool with context cancellation, bounded concurrency and error collection, with doc comments, then a few table-driven tests.
+Write a Java 21 class: an interval tree over long ranges with insert, delete and overlap queries, with Javadoc, then a few JUnit 5 tests.
+Write a TypeScript 5 module: a typed event emitter with once(), off(), wildcard listeners and async listeners awaited in order, with TSDoc, then a few Vitest tests.
+请用Go语言写一个并发安全的计数器，并编写单元测试，用中文注释。
+Erkläre auf Deutsch den Unterschied zwischen Prozessen und Threads, etwa 300 Wörter.
+think: A farmer has 17 sheep; all but 9 run away. Then he buys twice as many as he has left. How many sheep does he have? Check your reasoning.
+think: Design the database schema for a small hospital appointment system and explain the indexes you would add.

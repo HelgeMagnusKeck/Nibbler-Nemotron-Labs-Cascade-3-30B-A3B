@@ -1,0 +1,67 @@
+{
+  "description": "OpenAI structured outputs guide: content moderation with nullable fields.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "is_violating": {
+        "type": "boolean",
+        "description": "Indicates if the content is violating guidelines"
+      },
+      "category": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "description": "Type of violation, if the content is violating guidelines. Null otherwise.",
+        "enum": [
+          "violence",
+          "sexual",
+          "self_harm",
+          null
+        ]
+      },
+      "explanation_if_violating": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "description": "Explanation of why the content is violating"
+      }
+    },
+    "required": [
+      "is_violating",
+      "category",
+      "explanation_if_violating"
+    ],
+    "additionalProperties": false
+  },
+  "valid": [
+    {
+      "is_violating": false,
+      "category": null,
+      "explanation_if_violating": null
+    },
+    {
+      "is_violating": true,
+      "category": "violence",
+      "explanation_if_violating": "Threatens harm."
+    }
+  ],
+  "invalid": [
+    {
+      "is_violating": "no",
+      "category": null,
+      "explanation_if_violating": null
+    },
+    {
+      "is_violating": true,
+      "category": "spam",
+      "explanation_if_violating": null
+    },
+    {
+      "is_violating": true,
+      "category": null,
+      "explanation_if_violating": 3
+    }
+  ]
+}

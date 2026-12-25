@@ -1,0 +1,318 @@
+{
+  "description": "Arrays with size bounds, tuples (prefixItems, items false) and nesting.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "tags": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "minItems": 1,
+        "maxItems": 3
+      },
+      "point": {
+        "type": "array",
+        "prefixItems": [
+          {
+            "type": "number"
+          },
+          {
+            "type": "number"
+          }
+        ],
+        "items": false,
+        "minItems": 2
+      },
+      "matrix": {
+        "type": "array",
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "maxItems": 4
+      },
+      "record": {
+        "type": "array",
+        "prefixItems": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "integer"
+          }
+        ],
+        "items": {
+          "type": "boolean"
+        },
+        "maxItems": 4
+      },
+      "anything": {
+        "type": "array"
+      },
+      "unique_off": {
+        "type": "array",
+        "items": {
+          "enum": [
+            "a",
+            "b"
+          ]
+        },
+        "uniqueItems": false
+      }
+    },
+    "required": [
+      "tags",
+      "point",
+      "matrix",
+      "record",
+      "anything",
+      "unique_off"
+    ],
+    "additionalProperties": false
+  },
+  "valid": [
+    {
+      "tags": [
+        "a"
+      ],
+      "point": [
+        1,
+        2.5
+      ],
+      "matrix": [],
+      "record": [],
+      "anything": [],
+      "unique_off": []
+    },
+    {
+      "tags": [
+        "a",
+        "b",
+        "c"
+      ],
+      "point": [
+        -1,
+        0
+      ],
+      "matrix": [
+        [
+          1,
+          2
+        ],
+        [
+          3,
+          4
+        ],
+        [
+          5,
+          6
+        ],
+        [
+          7,
+          8
+        ]
+      ],
+      "record": [
+        "x",
+        1,
+        true,
+        false
+      ],
+      "anything": [
+        1,
+        "a",
+        null,
+        {
+          "k": []
+        },
+        [
+          []
+        ]
+      ],
+      "unique_off": [
+        "a",
+        "a",
+        "b"
+      ]
+    },
+    {
+      "tags": [
+        "only"
+      ],
+      "point": [
+        0.5,
+        1e+20
+      ],
+      "matrix": [
+        [
+          0,
+          -1
+        ]
+      ],
+      "record": [
+        "x"
+      ],
+      "anything": [
+        true
+      ],
+      "unique_off": [
+        "b"
+      ]
+    }
+  ],
+  "invalid": [
+    {
+      "tags": [],
+      "point": [
+        1,
+        2
+      ],
+      "matrix": [],
+      "record": [],
+      "anything": [],
+      "unique_off": []
+    },
+    {
+      "tags": [
+        "a",
+        "b",
+        "c",
+        "d"
+      ],
+      "point": [
+        1,
+        2
+      ],
+      "matrix": [],
+      "record": [],
+      "anything": [],
+      "unique_off": []
+    },
+    {
+      "tags": [
+        "a"
+      ],
+      "point": [
+        1
+      ],
+      "matrix": [],
+      "record": [],
+      "anything": [],
+      "unique_off": []
+    },
+    {
+      "tags": [
+        "a"
+      ],
+      "point": [
+        1,
+        2,
+        3
+      ],
+      "matrix": [],
+      "record": [],
+      "anything": [],
+      "unique_off": []
+    },
+    {
+      "tags": [
+        "a"
+      ],
+      "point": [
+        1,
+        2
+      ],
+      "matrix": [
+        [
+          1
+        ]
+      ],
+      "record": [],
+      "anything": [],
+      "unique_off": []
+    },
+    {
+      "tags": [
+        "a"
+      ],
+      "point": [
+        1,
+        2
+      ],
+      "matrix": [],
+      "record": [
+        "x",
+        1,
+        true,
+        false,
+        true
+      ],
+      "anything": [],
+      "unique_off": []
+    },
+    {
+      "tags": [
+        "a"
+      ],
+      "point": [
+        1,
+        2
+      ],
+      "matrix": [],
+      "record": [
+        1
+      ],
+      "anything": [],
+      "unique_off": []
+    },
+    {
+      "tags": [
+        "a"
+      ],
+      "point": [
+        1,
+        2
+      ],
+      "matrix": [],
+      "record": [
+        "x",
+        "y"
+      ],
+      "anything": [],
+      "unique_off": []
+    },
+    {
+      "tags": [
+        "a"
+      ],
+      "point": [
+        1,
+        2
+      ],
+      "matrix": [],
+      "record": [],
+      "anything": {},
+      "unique_off": []
+    },
+    {
+      "tags": [
+        "a"
+      ],
+      "point": [
+        1,
+        2
+      ],
+      "matrix": [],
+      "record": [],
+      "anything": [],
+      "unique_off": [
+        "c"
+      ]
+    }
+  ]
+}

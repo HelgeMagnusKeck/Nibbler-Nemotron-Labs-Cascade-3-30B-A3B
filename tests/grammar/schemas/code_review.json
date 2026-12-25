@@ -1,0 +1,124 @@
+{
+  "description": "A code review an agent writes: findings with severities, nullable suggestions, a confidence.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "summary": {
+        "type": "string"
+      },
+      "verdict": {
+        "type": "string",
+        "enum": [
+          "approve",
+          "request_changes",
+          "comment"
+        ]
+      },
+      "findings": {
+        "type": "array",
+        "maxItems": 20,
+        "items": {
+          "type": "object",
+          "properties": {
+            "file": {
+              "type": "string",
+              "minLength": 1
+            },
+            "line": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "severity": {
+              "type": "string",
+              "enum": [
+                "low",
+                "medium",
+                "high",
+                "critical"
+              ]
+            },
+            "message": {
+              "type": "string"
+            },
+            "suggestion": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "file",
+            "line",
+            "severity",
+            "message",
+            "suggestion"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "confidence": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
+      }
+    },
+    "required": [
+      "summary",
+      "verdict",
+      "findings",
+      "confidence"
+    ],
+    "additionalProperties": false
+  },
+  "valid": [
+    {
+      "summary": "One off-by-one.",
+      "verdict": "request_changes",
+      "findings": [
+        {
+          "file": "src/a.cpp",
+          "line": 42,
+          "severity": "high",
+          "message": "i <= n reads past the end",
+          "suggestion": "for (size_t i = 0; i < n; ++i)"
+        }
+      ],
+      "confidence": 0.9
+    },
+    {
+      "summary": "",
+      "verdict": "approve",
+      "findings": [],
+      "confidence": 1
+    }
+  ],
+  "invalid": [
+    {
+      "summary": "",
+      "verdict": "lgtm",
+      "findings": [],
+      "confidence": 1
+    },
+    {
+      "summary": "",
+      "verdict": "approve",
+      "findings": [
+        {
+          "file": "",
+          "line": 1,
+          "severity": "low",
+          "message": "",
+          "suggestion": null
+        }
+      ],
+      "confidence": 1
+    },
+    {
+      "summary": "",
+      "verdict": "approve",
+      "findings": [],
+      "confidence": 1.5
+    }
+  ]
+}

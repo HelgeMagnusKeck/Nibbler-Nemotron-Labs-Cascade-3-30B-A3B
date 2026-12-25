@@ -1,0 +1,170 @@
+{
+  "description": "allOf over $refs, a $ref with sibling keywords, and allOf distributed over anyOf.",
+  "strict": true,
+  "schema": {
+    "$defs": {
+      "base": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "named": {
+        "properties": {
+          "name": {
+            "minLength": 1
+          }
+        },
+        "required": [
+          "name"
+        ]
+      }
+    },
+    "allOf": [
+      {
+        "$ref": "#/$defs/base"
+      },
+      {
+        "$ref": "#/$defs/named"
+      },
+      {
+        "properties": {
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "contact": {
+            "allOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ],
+            "anyOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "email"
+                  },
+                  "address": {
+                    "type": "string",
+                    "format": "email"
+                  }
+                },
+                "required": [
+                  "address"
+                ]
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "phone"
+                  },
+                  "number": {
+                    "type": "string",
+                    "pattern": "^\\+?[0-9]{3,15}$"
+                  }
+                },
+                "required": [
+                  "number"
+                ]
+              }
+            ]
+          },
+          "owner": {
+            "$ref": "#/$defs/base",
+            "required": [
+              "name"
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "valid": [
+    {
+      "id": 1,
+      "name": "x"
+    },
+    {
+      "id": 2,
+      "name": "y",
+      "tags": [
+        "a"
+      ],
+      "contact": {
+        "kind": "email",
+        "address": "a@b.co"
+      },
+      "owner": {
+        "id": 3,
+        "name": "z"
+      }
+    },
+    {
+      "id": 2,
+      "name": "y",
+      "contact": {
+        "kind": "phone",
+        "number": "+4912345"
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "x"
+    },
+    {
+      "id": 0,
+      "name": "x"
+    },
+    {
+      "id": 1,
+      "name": ""
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 1,
+      "name": "x",
+      "owner": {
+        "id": 3
+      }
+    },
+    {
+      "id": 1,
+      "name": "x",
+      "contact": {
+        "kind": "email",
+        "number": "+49123"
+      }
+    },
+    {
+      "id": 1,
+      "name": "x",
+      "contact": {
+        "kind": "fax",
+        "number": "123"
+      }
+    }
+  ]
+}

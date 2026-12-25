@@ -1,0 +1,11 @@
+json-ws ::= ("\n" [\x09 ]{0,40} | " ")?
+json-kv ::= "\"color\"" ":" json-ws ("\"red\"" | "\"green\"" | "\"blue\"")
+json-kv-2 ::= "\"level\"" ":" json-ws ("1" | "2" | "3" | "\"max\"" | "null" | "true")
+json-kv-3 ::= "\"fixed\"" ":" json-ws "\"v1\""
+json-kv-4 ::= "\"answer\"" ":" json-ws ("1" | "2.0")
+json-kv-5 ::= "\"ratio\"" ":" json-ws "0.5"
+json-kv-6 ::= "\"pair\"" ":" json-ws ("[" json-ws "1" "," json-ws "2" json-ws "]" | "{" json-ws "\"a\"" ":" json-ws "null" json-ws "}")
+json-kv-7 ::= "\"tag\"" ":" json-ws ("\"a\"" | "\"bb\"")
+json-kv-8 ::= "\"quote\"" ":" json-ws ("\"say \\\"hi\\\"\"" | "\"back\\\\slash\"" | "\"tab\\there\"" | "\"\u00FCn\u00EF\"")
+json-obj ::= "{" json-ws json-kv "," json-ws json-kv-2 "," json-ws json-kv-3 "," json-ws json-kv-4 "," json-ws json-kv-5 "," json-ws json-kv-6 "," json-ws json-kv-7 "," json-ws json-kv-8 json-ws "}"
+json ::= json-obj

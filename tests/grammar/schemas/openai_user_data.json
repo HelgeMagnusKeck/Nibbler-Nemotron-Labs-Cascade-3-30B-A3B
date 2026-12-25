@@ -1,0 +1,77 @@
+{
+  "description": "OpenAI structured outputs guide: user data with a pattern and an email format.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "name": {
+        "type": "string",
+        "description": "The name of the user"
+      },
+      "username": {
+        "type": "string",
+        "description": "The username of the user. Must start with @",
+        "pattern": "^@[a-zA-Z0-9_]+$"
+      },
+      "email": {
+        "type": "string",
+        "description": "The email of the user",
+        "format": "email"
+      }
+    },
+    "required": [
+      "name",
+      "username",
+      "email"
+    ],
+    "additionalProperties": false
+  },
+  "valid": [
+    {
+      "name": "Jane Doe",
+      "username": "@jane_doe",
+      "email": "jane.doe@example.com"
+    },
+    {
+      "name": "",
+      "username": "@x",
+      "email": "a@b"
+    },
+    {
+      "name": "Zoë \"Z\" Ünal\n\t\\",
+      "username": "@Z_9",
+      "email": "z+tag@mail.example.org"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "Jane",
+      "username": "jane",
+      "email": "jane@example.com"
+    },
+    {
+      "name": "Jane",
+      "username": "@jane doe",
+      "email": "jane@example.com"
+    },
+    {
+      "name": "Jane",
+      "username": "@jane",
+      "email": "not-an-email"
+    },
+    {
+      "name": "Jane",
+      "username": "@jane"
+    },
+    {
+      "name": "Jane",
+      "username": "@jane",
+      "email": "jane@example.com",
+      "age": 3
+    },
+    {
+      "name": 5,
+      "username": "@jane",
+      "email": "jane@example.com"
+    }
+  ]
+}

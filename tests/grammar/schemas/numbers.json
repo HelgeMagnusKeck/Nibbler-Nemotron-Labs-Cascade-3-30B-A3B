@@ -1,0 +1,177 @@
+{
+  "description": "Integer and number bounds (exclusive, fractional, draft-04 booleans) and multipleOf.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "age": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 150
+      },
+      "temp": {
+        "type": "number",
+        "exclusiveMinimum": -273.15,
+        "maximum": 1000
+      },
+      "pct": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
+      },
+      "step5": {
+        "type": "integer",
+        "multipleOf": 5,
+        "minimum": -20,
+        "maximum": 100
+      },
+      "cents": {
+        "type": "number",
+        "multipleOf": 0.01,
+        "minimum": 0
+      },
+      "big": {
+        "type": "integer",
+        "minimum": 1000000,
+        "exclusiveMaximum": 10000000000
+      },
+      "neg": {
+        "type": "integer",
+        "maximum": -1
+      },
+      "odd_bounds": {
+        "type": "integer",
+        "minimum": 2.5,
+        "maximum": 7.5
+      },
+      "any_int": {
+        "type": "integer"
+      },
+      "any_num": {
+        "type": "number"
+      },
+      "half": {
+        "type": "integer",
+        "multipleOf": 0.5
+      },
+      "draft4": {
+        "type": "number",
+        "minimum": 0,
+        "exclusiveMinimum": true,
+        "maximum": 10,
+        "exclusiveMaximum": true
+      },
+      "dozen": {
+        "type": "number",
+        "multipleOf": 12,
+        "exclusiveMinimum": 0,
+        "maximum": 1000
+      }
+    },
+    "required": [],
+    "additionalProperties": false
+  },
+  "valid": [
+    {
+      "age": 0,
+      "temp": -273.14,
+      "pct": 0.5,
+      "step5": -20,
+      "cents": 19.99,
+      "big": 1000000,
+      "neg": -1,
+      "odd_bounds": 3,
+      "any_int": 0,
+      "any_num": 15000000000.0,
+      "half": 7,
+      "draft4": 0.001,
+      "dozen": 12
+    },
+    {
+      "age": 150,
+      "temp": 1000,
+      "pct": 1,
+      "step5": 95,
+      "cents": 0,
+      "big": 9999999999,
+      "neg": -12345,
+      "odd_bounds": 7,
+      "any_int": 123456789012345678901234567890,
+      "any_num": 1e-05,
+      "half": -3,
+      "draft4": 9.999,
+      "dozen": 996
+    },
+    {
+      "temp": 0.0001,
+      "pct": 0,
+      "step5": 0,
+      "cents": 0.5,
+      "any_num": -0.0
+    }
+  ],
+  "invalid": [
+    {
+      "age": -1
+    },
+    {
+      "age": 151
+    },
+    {
+      "age": 1.5
+    },
+    {
+      "temp": -273.15
+    },
+    {
+      "temp": -300
+    },
+    {
+      "pct": 1.01
+    },
+    {
+      "step5": 7
+    },
+    {
+      "step5": 105
+    },
+    {
+      "cents": 0.001
+    },
+    {
+      "cents": -1
+    },
+    {
+      "big": 999999
+    },
+    {
+      "big": 10000000000
+    },
+    {
+      "neg": 0
+    },
+    {
+      "odd_bounds": 2
+    },
+    {
+      "odd_bounds": 8
+    },
+    {
+      "any_int": 1.5
+    },
+    {
+      "draft4": 0
+    },
+    {
+      "draft4": 10
+    },
+    {
+      "dozen": 0
+    },
+    {
+      "dozen": 1008
+    },
+    {
+      "dozen": 13
+    }
+  ]
+}

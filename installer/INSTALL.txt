@@ -1,0 +1,89 @@
+Nibbler - a fast server for Qwen4-35B-A3B (4-bit NVFP4) on NVIDIA N1X laptops
+==============================================================================
+https://github.com/HelgeMagnusKeck/Nibbler
+
+What it needs
+  - A Windows 11 on Arm laptop with the NVIDIA N1X (RTX Spark) GPU and 128 GB of memory
+  - At least 32 GB of that memory given to the GPU: NVIDIA app > System > Advanced > GPU memory, but not so much
+    that Windows keeps too little for the ~23 GB the server holds in its RAM (on a 128 GB laptop at most about
+    80 GB; the installer says how much fits this PC)
+  - NVIDIA graphics driver 616.41 or newer
+  - 50 GB of free disk space, and the internet for the 45 GB model download from Hugging Face
+  - For video, and pictures other than JPEG, PNG, BMP and GIF: FFmpeg (ffmpeg.exe and ffprobe.exe) on the PATH.
+    Optional, and not included: Nibbler runs it as a separate program when it finds it.
+
+Install
+  1. Unpack this zip to a folder.
+  2. Double-click "Install Nibbler.cmd". It checks this PC first and says how to fix anything that is missing,
+     then copies Nibbler to %LOCALAPPDATA%\Nibbler and downloads the model files (every file is checked by its
+     sha256). A download that stops resumes when you run the installer again.
+     A GPU share too large for this PC is a warning with the largest share that fits, not a stop (the share can be
+     changed after the install); at the end the installed server checks its memory plan again (nibbler.exe --plan).
+  Options (add them after "Install Nibbler.cmd" in a terminal):
+     -Target D:\Nibbler        install somewhere else
+     -Source E:\models -Link   take the model files from a folder instead of downloading them (found by file
+                               name); -Link makes hard links instead of copies when it is on the same drive
+     -ModelDir D:\Models\Qwen4 keep the checkpoint (43.7 GB of the 45) in a folder of your own instead of the
+                               install folder. Files it already holds are checked and used where they are (nothing
+                               is copied), missing ones are downloaded into it, and a copy in the install folder
+                               is removed. A file there that is not right is never deleted or overwritten: the
+                               installer names it, says where the right one is, and ends incomplete.
+                               -ReplaceModelFiles lets it replace such a file. A folder with other *.safetensors
+                               files is refused.  -NoModelDir: back to the install folder
+     -NoW4                     without the dense W4 side file (0.8 GB): not downloaded, settings.json "w4": false;
+                               writing is slower (13-20 % faster with it, measured 2026-12-09), and long prompts
+                               read without the prompt options, more slowly. One already there stays. -W4: with it again (downloaded if missing). Without either, the setting is
+                               kept; a first install asks (yes by default)
+     -Port 8086                another port for the server
+     -DesktopShortcuts         Start and Stop on the desktop too;  -NoShortcuts: no shortcuts at all
+     -Autostart                start Nibbler when you sign in to Windows (the installer asks; no by default)
+     -Unattended               ask nothing;  -Verify: check every model file again;  -Force: skip failed checks
+  Running the installer again repairs or updates an installation; model files that are already right are kept.
+  A file is replaced only once the new one is downloaded and checked: a download that stops leaves the old file.
+  The model is NVIDIA's checkpoint. Its last file (model-00004-of-00004.safetensors) is accepted in both versions
+  on Hugging Face: the later one changed only weights Nibbler does not load. Downloads fetch the earlier one.
+  An installation with RadixArk's checkpoint (11 shards, earlier versions) gets NVIDIA's in its place: the
+  installer asks, downloads it and then removes RadixArk's files from the install folder. A model folder of
+  your own that holds RadixArk's is refused and left as it is.
+
+Use
+  Start Menu > Nibbler > Start Nibbler. The model loads in about 10-15 s; the server then listens on
+  http://127.0.0.1:8085 with an OpenAI-style API (/v1/chat/completions, /v1/completions, /v1/responses), an
+  Anthropic-style API (/v1/messages), and a dashboard at http://127.0.0.1:8085/ (Start Menu > Nibbler Dashboard).
+  The model id is qwen4-35b-a3b-nibbler. Stop Nibbler frees the GPU memory again.
+  Started with Windows (-Autostart, or "yes" when the installer asks), its window opens minimized at sign-in and
+  holds about 29 GB of GPU memory until you stop it. Run the installer again to change that.
+  The Nibbler App (https://github.com/HelgeMagnusKeck/Nibbler-App) does the same from the tray: it installs,
+  starts and stops the server, edits its settings and shows the speed and the model's experts at work.
+
+Settings
+  settings.json in the install folder: port, ctx (context length in tokens), slots (requests at once), listen
+  (127.0.0.1; 0.0.0.0 for the local network, then also set apiKey) and apiKey. More keys, each optional (absent
+  means the server's default): kvGib (conversation cache, GiB), modelDir (the checkpoint's folder when it is not
+  in the install folder; -ModelDir above sets it), w4 (false: without the dense W4 side file; -NoW4 / -W4
+  above set it), w4File, promptK8 ("on"/"off"), alias, images
+  (false turns images off), imageMaxPixels, imageCacheMib, imageFetch (false: picture links are not downloaded),
+  thinkingLoop, answerRoom, allowedHosts and trustedOrigins (lists). They apply at
+  the next start. snapshots (resume points of the conversation cache, 74.4 MiB of RAM each; absent: automatic) and
+  tablesGpu (true: experimental, for 64 GB machines: the model's tables in the GPU memory share; set the share to
+  48 GB). ngramSsd (true: the 19 GB n-gram table stays on the SSD behind a page cache of ngramCacheMib MiB, default
+  1024; for 64 GB machines, writing about 9 % and long reads about 15 % slower). What each setting costs in memory: docs/memory.md in the source repository.
+  If a new kernel misbehaves on your machine: "k8Tma": false, "qfuse": false and "pickParts": false each go back
+  to the kernel before it (the same tokens, reading 1-3 % slower each; the log's "kernel forms:" line says what
+  runs). "sc5": false keeps the experts' scales as loaded instead of 5-bit codes (the same tokens, writing a little
+  slower; the log's "expert scales:" line says what runs).
+  Off by default: "ultra": true (Ultra mode: faster writing, the text changes a little; it also keeps the linear
+  attention state in 16 bits, "gdn16", which "gdn16": false turns off) and "copyCorpusMib": 64 (MiB of RAM, at most 4096, that keep
+  earlier requests' text as drafts for later ones: a retried request or a file written again comes faster, the
+  same tokens; a request's speed then shows whether another user's text was alike, so leave it off on a server
+  that others use). The comment at the top of start-nibbler.ps1 lists every key. Keys of options the server no
+  longer has (lateSystemAsUser, buildInfo, promptR16, promptHc2, promptGdnc, promptK4x2, promptA16, hc2Level, sel8,
+  blockVerify) are ignored.
+
+Uninstall
+  Start Menu > Nibbler > Uninstall Nibbler. It asks whether to keep the model files (kept by default). A model
+  folder of your own (-ModelDir) is never touched.
+
+Licenses
+  Nibbler: MIT (LICENSE). Not Nibbler's work, each under its own license (see THIRD-PARTY-NOTICES.md):
+  stb_image (built into nibbler.exe; MIT) and the model files.

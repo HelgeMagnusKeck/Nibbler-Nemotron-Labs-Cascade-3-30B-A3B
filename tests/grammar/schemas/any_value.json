@@ -1,0 +1,30 @@
+{
+  "description": "The empty schema: any JSON value.",
+  "schema": {},
+  "valid": [
+    1,
+    -0.0025,
+    "text",
+    null,
+    true,
+    [],
+    {},
+    {
+      "a": [
+        1,
+        {
+          "b": null
+        }
+      ],
+      "c": "é\n"
+    },
+    [
+      [
+        [
+          []
+        ]
+      ]
+    ]
+  ],
+  "invalid": []
+}

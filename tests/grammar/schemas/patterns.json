@@ -1,0 +1,133 @@
+{
+  "description": "ECMAScript patterns: anchored, free, groups, alternation, escapes; each property optional.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "color": {
+        "type": "string",
+        "pattern": "^#[0-9a-fA-F]{6}$"
+      },
+      "version": {
+        "type": "string",
+        "pattern": "^v?(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+      },
+      "phone": {
+        "type": "string",
+        "pattern": "^\\+?[1-9]\\d{1,14}$"
+      },
+      "slug": {
+        "type": "string",
+        "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+      },
+      "nonblank": {
+        "type": "string",
+        "pattern": "\\S"
+      },
+      "code": {
+        "type": "string",
+        "pattern": "^[A-Z]{3}-\\d{4}$"
+      },
+      "contains_api": {
+        "type": "string",
+        "pattern": "api"
+      },
+      "word_or_num": {
+        "type": "string",
+        "pattern": "^(?:[A-Za-z]+|\\d+)$"
+      },
+      "quoted": {
+        "type": "string",
+        "pattern": "^\"[^\"]*\"$"
+      },
+      "named": {
+        "type": "string",
+        "pattern": "^(?<year>\\d{4})-(?<rest>[^\\s]+)$"
+      },
+      "starts": {
+        "type": "string",
+        "pattern": "^ab|cd$"
+      }
+    },
+    "required": [],
+    "additionalProperties": false
+  },
+  "valid": [
+    {
+      "color": "#1a2B3c",
+      "version": "v1.20.3",
+      "phone": "+4917612345678",
+      "slug": "my-post-42",
+      "nonblank": "  x ",
+      "code": "ABC-1234",
+      "contains_api": "rapid",
+      "word_or_num": "Hello",
+      "quoted": "\"hi there\"",
+      "named": "2026-dec",
+      "starts": "abacus"
+    },
+    {
+      "version": "0.0.0",
+      "phone": "12",
+      "slug": "a",
+      "nonblank": "é",
+      "contains_api": "api",
+      "word_or_num": "007",
+      "quoted": "\"\"",
+      "starts": "the cd"
+    },
+    {}
+  ],
+  "invalid": [
+    {
+      "color": "#12345"
+    },
+    {
+      "color": "123456"
+    },
+    {
+      "version": "1.02.3"
+    },
+    {
+      "version": "v1.2"
+    },
+    {
+      "phone": "+0123"
+    },
+    {
+      "phone": "1"
+    },
+    {
+      "slug": "a--b"
+    },
+    {
+      "slug": "-a"
+    },
+    {
+      "nonblank": "  \t "
+    },
+    {
+      "nonblank": ""
+    },
+    {
+      "code": "AB-1234"
+    },
+    {
+      "contains_api": "apx"
+    },
+    {
+      "word_or_num": "abc123"
+    },
+    {
+      "quoted": "\"a\"b\""
+    },
+    {
+      "named": "26-x"
+    },
+    {
+      "named": "2026-a b"
+    },
+    {
+      "starts": "xab"
+    }
+  ]
+}

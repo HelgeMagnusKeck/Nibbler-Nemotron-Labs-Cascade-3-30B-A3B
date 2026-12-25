@@ -1,0 +1,34 @@
+Nibbler for Nemotron Cascade-3 - a server for Nemotron-Labs-Cascade-3-30B-A3B on NVIDIA RTX Spark laptops (preview)
+===================================================================================================================
+https://github.com/HelgeMagnusKeck/Nibbler-Nemotron-Labs-Cascade-3-30B-A3B
+
+This package is for Windows on Arm laptops with the RTX Spark N1X. It is tested on one such laptop.
+
+What it needs
+  - A Windows 11 on Arm laptop with the NVIDIA N1X (RTX Spark) GPU
+  - About 20 GB of GPU memory with the default context of 262144 tokens: NVIDIA app > System > Advanced > GPU memory
+  - NVIDIA graphics driver 616.41 or newer
+  - The model, Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4 from Hugging Face (5 safetensors shards, 21 GB, with
+    config.json, tokenizer.json and model.safetensors.index.json). It is not part of this package and keeps its own
+    license, which is on its Hugging Face page.
+
+The easy way: the Nibbler App
+  The Nibbler App (https://github.com/HelgeMagnusKeck/Nibbler-App) installs this server and the model for you: in
+  its setup, choose Nemotron Cascade-3. It starts and stops the server and shows its speed.
+
+By hand
+  1. Unpack this zip to a folder.
+  2. Download the model's files into a folder of your own, for example D:\Models\Cascade-3.
+  3. In a terminal in the unpacked folder:
+
+     bin\nibbler.exe --model-dir D:\Models\Cascade-3 --port 8086
+
+     The server answers on http://127.0.0.1:8086 with the OpenAI and Anthropic APIs. Loading takes about 10 seconds
+     from a fast disk. Ctrl+C stops it.
+  --ctx N sets the context in tokens, up to 262144 (the default). It answers one request at a time.
+  --host 0.0.0.0 opens the server to your network: use it together with --api-key.
+  bin\nibbler.exe --help lists every option. Most of those not named here belong to Nibbler's Qwen engine and do
+  nothing in this server. It reads text only: pictures and structured output are not served.
+
+Remove it
+  Stop the server and delete the folder.

@@ -1,0 +1,85 @@
+{
+  "description": "OpenAI structured outputs guide: chain of thought steps.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "steps": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "explanation": {
+              "type": "string"
+            },
+            "output": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "explanation",
+            "output"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "final_answer": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "steps",
+      "final_answer"
+    ],
+    "additionalProperties": false
+  },
+  "valid": [
+    {
+      "steps": [
+        {
+          "explanation": "Start with 8x + 7 = -23.",
+          "output": "8x + 7 = -23"
+        },
+        {
+          "explanation": "Subtract 7 from both sides.",
+          "output": "8x = -30"
+        },
+        {
+          "explanation": "Divide by 8.",
+          "output": "x = -30 / 8"
+        }
+      ],
+      "final_answer": "x = -3.75"
+    },
+    {
+      "steps": [],
+      "final_answer": ""
+    }
+  ],
+  "invalid": [
+    {
+      "steps": [
+        {
+          "explanation": "a"
+        }
+      ],
+      "final_answer": "b"
+    },
+    {
+      "steps": "none",
+      "final_answer": "b"
+    },
+    {
+      "final_answer": "b"
+    },
+    {
+      "steps": [
+        {
+          "explanation": "a",
+          "output": "b",
+          "note": "c"
+        }
+      ],
+      "final_answer": "b"
+    }
+  ]
+}

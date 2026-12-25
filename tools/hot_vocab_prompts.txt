@@ -1,0 +1,236 @@
+# Prompts whose answers rank the drafter's hot ids (tools/hot_vocab.py gen, src/kern/draft README "Hot ids from the
+# model's own output"): code, prose and reasoning requests written for this list, one per line. None of them is in
+# tools/hot_vocab_eval.txt, the golden cases (tests/golden/basalt) or batch_probe's 16 tasks, which measure the ranking.
+Write a Python script that walks a directory tree and prints the ten largest files with their sizes in human-readable units.
+Write a Python class for a simple matrix type with addition, multiplication, transpose and a readable __repr__, plus pytest tests.
+Write a Python async web scraper with aiohttp that fetches a list of URLs with at most five requests at once and saves the page titles to a CSV file.
+Write a Python function that computes the Levenshtein distance between two strings, explain its complexity, and add doctests.
+Write a Flask REST API in Python for a to-do list with create, list, update and delete endpoints, using SQLite.
+Write a Python dataclass-based configuration loader that reads TOML, validates types and reports every error with its key path.
+Write a Python command-line tool with argparse that converts JSON files to YAML and back, with a --pretty option.
+Write a pandas script that loads sales data from a CSV, groups it by month and region, and plots the totals with matplotlib.
+Write a C++20 function template that splits a string_view by a delimiter without allocating, returning a lazy range, with examples.
+Write a C++ program that implements Dijkstra's shortest path algorithm on an adjacency list with a priority queue.
+Write a C++17 RAII wrapper for a POSIX file descriptor with move semantics, and explain why copying is deleted.
+Write a C++ class for a fixed-size object pool allocator and show how to use it with placement new.
+Write a modern C++ JSON tokenizer that turns a string into tokens (braces, strings, numbers, literals) with error positions.
+Write a C++ unit test suite with Catch2 for a function that parses dates in the ISO 8601 format.
+Write a C function that reverses a singly linked list in place, and a main that builds, prints and frees a list.
+Write a C program that counts word frequencies in a text file using a hash table with chaining, and prints the top 20.
+Write a C implementation of a dynamic array (vector) of ints with push, pop, get and automatic growth, with error checks.
+Write a C# record type for an invoice with line items, a computed total and validation, plus a few NUnit tests.
+Write an ASP.NET Core minimal API in C# for managing books with Entity Framework Core and an in-memory database.
+Write a C# LINQ query example that groups orders by customer, sums the amounts and returns the top five customers.
+Write a C# BackgroundService that polls a folder every minute and moves new files into dated subfolders, with logging.
+Write a Java class that implements a binary search tree with insert, delete, contains and in-order traversal, with JUnit 5 tests.
+Write a Spring Boot REST controller in Java for customers with validation annotations and a global exception handler.
+Write a Java program that reads a large log file line by line with streams and counts the errors per hour.
+Write a Kotlin data class and repository for notes in an Android app using Room, with a DAO and a ViewModel.
+Write a Kotlin coroutine example that downloads three files in parallel and reports progress with a Flow.
+Write a Go program that watches a directory for changes and prints every created, modified or deleted file.
+Write a Rust function that parses command-line arguments with clap into a struct, and a main that prints the parsed values.
+Write a Rust implementation of a generic stack with push, pop, peek and an iterator, with unit tests.
+Write a Rust program that spawns threads to compute the sum of a large vector in chunks and combines the results with channels.
+Write a TypeScript React component for a searchable, sortable table of users with pagination, using hooks.
+Write a TypeScript Express server with a route that validates a request body with zod and returns typed errors.
+Write a JavaScript function that debounces another function, with a cancel method and an option to run on the leading edge.
+Write a vanilla JavaScript to-do app with HTML and CSS that stores the items in localStorage.
+Write a Node.js script that reads a directory of Markdown files and generates an HTML index page with links and titles.
+Write a JavaScript promise-based retry helper and show how to use it with fetch.
+Write SQL queries for an online shop: monthly revenue, the ten best-selling products, and customers without orders in the last year.
+Write a PostgreSQL function and trigger that keeps an updated_at column current on every update.
+Write a Bash script that backs up a folder to a dated tar.gz archive and deletes archives older than 30 days.
+Write a PowerShell script that lists all services set to start automatically but not running, and exports them to CSV.
+Write an HTML page with CSS grid that shows a responsive photo gallery with captions and a dark mode toggle.
+Write a Swift struct for a bank account with deposit and withdraw methods that throw errors, plus XCTest tests.
+Write a PHP class that connects to MySQL with PDO and implements a simple repository for blog posts.
+Write a Ruby class for a deck of playing cards with shuffle and deal methods, and RSpec tests.
+Write a Lua module for a simple state machine with states, transitions and callbacks.
+Write a Haskell function that computes prime numbers with a sieve, and explain lazy evaluation in it.
+Write a Dockerfile and a docker-compose.yml for a Python web app with a PostgreSQL database and a Redis cache.
+Write a GitHub Actions workflow that builds a .NET project, runs its tests and uploads the test results.
+Write a CMakeLists.txt for a C++ project with a library, an executable, GoogleTest tests and warnings as errors.
+Explain the difference between a mutex, a semaphore and a condition variable, with a short C++ example of each.
+Explain how a hash map handles collisions, compare chaining and open addressing, and give a small Python example.
+Explain what async and await do in C#, how the state machine works, and common mistakes, with code examples.
+Review this Python function and suggest improvements: def avg(l): s=0; for i in range(len(l)): s+=l[i]; return s/len(l)
+Find the bug in this JavaScript code and fix it: for (var i = 0; i < 3; i++) { setTimeout(() => console.log(i), 100); }
+Write a regular expression that validates email addresses reasonably, explain each part, and show tests in Python.
+Write a Python implementation of the A* path-finding algorithm on a grid with obstacles, and print the found path.
+Write a C++ program that simulates a bank queue with random arrivals and reports the average waiting time.
+Write a Python script that resizes all JPEG images in a folder to a maximum width of 1024 pixels with Pillow.
+Write unit tests in Python with pytest for a function that converts Roman numerals to integers, including invalid input.
+Write a TypeScript implementation of a binary heap priority queue with a comparator, and tests with vitest.
+Write a Go command-line tool that computes SHA-256 checksums of files given as arguments, in parallel.
+Write a short story of about 600 words about a robot gardener on a space station who discovers a flower it did not plant.
+Write a short story about two old friends who meet again at a train station after twenty years. About 700 words.
+Write a fairy tale for children about a fox who learns to share, about 500 words.
+Write a mystery story opening of about 500 words set in a snowed-in mountain hotel.
+Write an essay of about 700 words on the advantages and disadvantages of working from home.
+Write an essay on how social media changes the way people read the news. About 600 words, with a clear thesis.
+Write an argumentative essay of about 600 words on whether schools should teach programming from primary school on.
+Explain how vaccines train the immune system, for a general audience, in about 500 words.
+Explain how the internet routes a message from one computer to another, in plain language, about 600 words.
+Explain to a beginner what inflation is, why it happens and how central banks respond. About 500 words.
+Explain the water cycle to a ten-year-old in a friendly tone, about 400 words.
+Explain how a jet engine works, step by step, for a curious adult without a technical background.
+Write a polite email to a colleague asking them to review a document by Friday, and offer help in return.
+Write a cover letter for a junior software developer position at a company that builds tools for hospitals.
+Write a complaint letter to an airline about lost luggage, asking for compensation. About 350 words.
+Write a thank-you note to a teacher who helped you prepare for an important exam.
+Write a product description for a waterproof hiking backpack with a 30-litre volume, about 200 words.
+Write a summary of the causes and consequences of the French Revolution in about 500 words.
+Write a speech for a best man at a wedding, warm and funny, about 500 words.
+Write a poem of four stanzas about autumn in a big city.
+Write a dialogue between a customer and a baker about ordering a birthday cake with special wishes.
+Write a travel blog post about a weekend in Lisbon: food, neighbourhoods and tips, about 600 words.
+Write a recipe for a vegetarian lasagne with ingredients, steps and tips for preparing it a day ahead.
+Write a short guide on how to start running as a beginner, with a four-week plan.
+Write a newsletter introduction for a local library announcing new opening hours and a reading club.
+Write meeting minutes for a project kick-off meeting with decisions, open questions and next steps.
+Write a job posting for a part-time barista at a small café, friendly tone.
+Write a short biography of Ada Lovelace for a school project, about 400 words.
+Write a review of a fictional science-fiction novel about the first city on Mars, about 400 words.
+Summarize the main ideas of the theory of evolution by natural selection in about 400 words.
+Describe a sunrise over the sea in vivid, literary prose, about 300 words.
+Schreibe eine kurze Geschichte über einen Hund, der sich in einer großen Stadt verirrt, etwa 400 Wörter.
+Erkläre in einfachen Worten, wie Solarzellen Strom erzeugen, etwa 300 Wörter.
+Schreibe eine höfliche E-Mail an einen Vermieter mit der Bitte um einen Termin zur Wohnungsübergabe.
+Écris un court texte sur les avantages du vélo en ville, environ 300 mots.
+Escribe un breve cuento sobre un pescador y una tormenta, unas 300 palabras.
+Translate into German: The meeting has been moved to Thursday afternoon because several team members are travelling on Wednesday. Please update your calendars and let me know if the new time does not work for you.
+Rewrite the following sentence in a more formal style and explain the changes: hey guys, the server is down again, can somebody look at it asap?
+Give ten tips for writing clear technical documentation, each with a short explanation.
+Write a step-by-step tutorial on setting up a Python virtual environment and installing packages, for Windows and Linux.
+Compare SQL and NoSQL databases in a table and explain when to choose which.
+Write a README for an open-source command-line tool that renames photos by the date they were taken.
+Write a code review comment explaining why a function with 200 lines should be split, politely and with suggestions.
+Plan a three-day sightseeing trip to Rome with a schedule for each day.
+Explain the rules of chess briefly and give three tips for beginners.
+Write a Go HTTP middleware that logs the method, path, status code and duration of every request, with a test using httptest.
+Write a Rust enum-based expression evaluator for + - * / and parentheses with a recursive-descent parser and error types.
+Write a Python script that tails a log file like tail -f and highlights lines that match a regular expression given on the command line.
+Write a C++20 coroutine generator type and use it to produce the Fibonacci numbers lazily.
+Write a Zig program that reads numbers from standard input and prints their mean, median and standard deviation.
+Write a Scala case class hierarchy for shapes with area and perimeter methods, and pattern matching over them.
+Write an Elixir GenServer that keeps a counter per key and resets all counters every hour.
+Write a Python FastAPI endpoint that accepts a file upload, stores it under a random name and returns its SHA-256 hash.
+Write a Terraform configuration for an S3 bucket with versioning, server-side encryption and a lifecycle rule that deletes old versions after 90 days.
+Write a Kubernetes Deployment and Service YAML for a web app with three replicas, liveness and readiness probes and resource limits.
+Write a Makefile for a C project with separate source and build folders, automatic header dependencies and a clean target.
+Write a git command sequence to split the last commit into two commits, and explain each step.
+Here is a Python traceback: KeyError: 'user_id' in handlers.py line 42 inside process_event(event). Explain the likely causes and show a defensive fix.
+This C# method throws a NullReferenceException sometimes: public string Name() => _customer.Profile.DisplayName.Trim(); Explain why and fix it with nullable reference types.
+Refactor this JavaScript callback code to async/await: fs.readFile(p, (e, d) => { if (e) return cb(e); db.save(JSON.parse(d), (e2) => cb(e2)); });
+Write a unified diff that adds input validation to a Python function def set_age(user, age): user.age = age, rejecting negative and non-integer ages.
+Return a JSON object describing a fictional user with name, email, roles (an array), address (nested) and created_at in ISO format. Output only the JSON.
+Write a Markdown table comparing Python, Go, Rust and Java on speed, memory safety, learning curve and typical use.
+Write a commit message for a change that replaces a global mutex with per-bucket locks in a hash map, following the conventional commits style.
+Write an architecture decision record for choosing PostgreSQL over MongoDB for an order management system.
+Solve step by step: a train leaves at 9:40 at 80 km/h, a second one leaves the same station at 10:10 at 110 km/h on the same track. When does the second catch up?
+Prove that the square root of 2 is irrational, and explain each step in plain words.
+A shop sells pens at 3 for 2 euros and notebooks at 4 euros each. Anna buys 12 pens and 5 notebooks and pays with a 50 euro note. How much change does she get? Show the work.
+Explain the time complexity of quicksort in the best, average and worst case, and how a random pivot helps.
+Design a URL shortener service: the API, the data model, how the short codes are generated and how it scales.
+Explain what a race condition is, show one in Python with threads, and fix it two different ways.
+Explain the CAP theorem with examples of systems that choose consistency or availability.
+请用Python写一个函数，统计一段中文文本中出现次数最多的十个词，并加上注释。
+请解释什么是机器学习中的过拟合，以及常见的防止过拟合的方法，大约300字。
+写一篇关于春节家庭团聚的短文，大约400字。
+请比较TCP和UDP协议的区别，并说明各自适合的应用场景。
+用JavaScript实现一个简单的待办事项列表，并解释代码的每个部分。
+写一封给客户的道歉邮件，说明订单延迟发货的原因并提供补偿方案。
+日本の四季について、それぞれの季節の特徴を短く説明してください。
+Scrivi una breve storia su un gatto che vive in una libreria antica, circa 300 parole.
+Explique en français comment fonctionne une base de données relationnelle, avec un exemple simple de tables.
+Explica en español qué es la programación orientada a objetos con un ejemplo en Java.
+Schreibe eine Python-Funktion, die prüft, ob ein Wort ein Palindrom ist, und erkläre sie auf Deutsch.
+Write an Ansible playbook that installs nginx, copies a site configuration and restarts the service when it changes.
+Write a Python script with sqlite3 that creates a small library database, inserts books and authors, and runs a join query.
+Write a WebSocket chat server in Node.js with the ws package that broadcasts messages to all connected clients.
+Write a C# Blazor component for a counter with a step size input and a reset button.
+Write a Python generator pipeline that reads a large CSV lazily, filters rows, and writes aggregates without loading everything into memory.
+Write an R script that loads a CSV, fits a linear regression and plots the residuals.
+Write a shader in GLSL that draws a smooth animated gradient based on time and pixel position.
+Write a Python unittest suite for a shopping cart class with add, remove, total and discount codes.
+请写一篇关于人工智能如何改变日常生活的文章，大约500字。
+请用通俗的语言解释区块链的基本原理，大约400字。
+写一个关于一只想学会飞翔的小乌龟的童话故事，大约500字。
+请介绍中国四大发明及其对世界的影响。
+请写一份周末去杭州西湖旅游的三天行程安排。
+请解释Python中的装饰器是什么，并给出两个例子，代码注释用中文。
+用C++实现一个简单的线程池，并用中文解释每个部分的作用。
+请写一个Java类实现单例模式，比较饿汉式和懒汉式的区别。
+请解释数据库索引的原理，以及什么情况下索引会失效。
+写一篇关于坚持跑步一年后的感想的散文，大约400字。
+请给一位刚入职的程序员写十条建议，每条附简短说明。
+请总结《红楼梦》的主要人物和故事情节，大约500字。
+请解释什么是RESTful API，并给出一个用户管理接口的设计示例。
+用TypeScript写一个防抖函数和节流函数，并用中文说明它们的区别。
+请写一封申请研究生导师的自荐信，研究方向是自然语言处理。
+请解释光合作用的过程，适合初中生阅读。
+请比较React和Vue两个前端框架的优缺点，用表格总结。
+请写一个Shell脚本，定时备份MySQL数据库并删除七天前的备份，注释用中文。
+请讲解快速排序算法的思想，并用Python实现，附上复杂度分析。
+写一首关于秋天思乡的现代诗。
+请解释Git中merge和rebase的区别，以及各自适用的场景。
+请分析远程办公对企业管理带来的挑战和应对方法，大约600字。
+请写一个产品说明：一款智能保温杯，大约200字。
+请用Rust写一个读取文件并统计每行字数的程序，用中文注释。
+请解释Docker容器和虚拟机的区别。
+请写一段会议纪要：讨论下季度产品发布计划，包括决定事项和待办事项。
+请解释HTTP和HTTPS的区别，以及TLS握手的过程。
+写一个关于城市夜晚的微型小说，大约300字。
+请帮我审查这段代码并提出改进建议：def f(a): return [x for x in a if a.count(x) == 1]
+请解释Go语言中的goroutine和channel，并给出一个生产者消费者的例子。
+Schreibe einen Blogartikel über die Vor- und Nachteile von Elektroautos, etwa 500 Wörter.
+Erkläre, wie eine Datenbanktransaktion funktioniert und was ACID bedeutet, mit einem Beispiel.
+Schreibe eine Kurzgeschichte über eine alte Uhrmacherin in einer Kleinstadt, etwa 500 Wörter.
+Schreibe eine Bewerbung als Softwareentwicklerin bei einem mittelständischen Maschinenbauunternehmen.
+Erkläre einem Schüler die Photosynthese in einfachen Worten.
+Schreibe eine Anleitung, wie man unter Linux einen Cronjob einrichtet, mit Beispielen.
+Fasse die Ursachen des Ersten Weltkriegs in etwa 400 Wörtern zusammen.
+Schreibe eine C#-Klasse für ein Bankkonto mit Einzahlung und Abhebung, Kommentare und Erklärung auf Deutsch.
+Schreibe eine Beschwerde an einen Online-Händler wegen einer beschädigten Lieferung.
+Erkläre den Unterschied zwischen Wetter und Klima und warum der Klimawandel ein Problem ist.
+Schreibe ein Gedicht über den Winter im Gebirge.
+Gib zehn Tipps für ein erfolgreiches Vorstellungsgespräch, jeweils mit kurzer Erklärung.
+Erkläre, was ein REST-API ist, und entwirf Endpunkte für eine Bibliotheksverwaltung.
+Schreibe eine Rezension eines erfundenen Kriminalromans, der in Hamburg spielt.
+Écris une lettre de motivation pour un stage dans une agence de communication.
+Explique le fonctionnement d'un moteur électrique de façon simple.
+Écris une courte nouvelle sur un boulanger qui découvre une recette secrète, environ 400 mots.
+Écris une fonction Python qui trie une liste de dictionnaires par plusieurs clés, avec des commentaires en français.
+Résume les causes et les conséquences de la révolution industrielle.
+Donne dix conseils pour mieux dormir, avec une courte explication pour chacun.
+Explique la différence entre le climat et la météo à un enfant de dix ans.
+Écris un article de blog sur un week-end à Lyon.
+Escribe un artículo sobre los beneficios de aprender un segundo idioma, unas 400 palabras.
+Explica cómo funciona Internet a una persona mayor, de forma sencilla.
+Escribe una carta formal para solicitar una beca universitaria.
+Escribe una función en JavaScript que valide un formulario de registro, con comentarios en español.
+Resume la historia de la conquista de América en unas 400 palabras.
+Escribe un cuento corto sobre una niña que encuentra un mapa antiguo.
+Da diez consejos para ahorrar dinero cada mes, con una breve explicación.
+Explica qué es la inteligencia artificial y sus riesgos, unas 300 palabras.
+プログラミング初心者のために、変数と関数の違いを例を挙げて説明してください。
+東京で週末に楽しめる観光プランを提案してください。
+猫と少年の友情についての短い物語を書いてください。
+PythonでCSVファイルを読み込んで集計する関数を書き、日本語でコメントを付けてください。
+リモートワークのメリットとデメリットについて、400字程度で論じてください。
+日本の伝統的な正月の過ごし方について説明してください。
+기계 학습이 무엇인지 초보자에게 쉽게 설명해 주세요.
+서울에서 주말 여행 일정을 짜 주세요.
+건강한 아침 식사의 중요성에 대한 짧은 글을 써 주세요.
+Напиши короткий рассказ о старом маяке и его смотрителе, около 400 слов.
+Объясни простыми словами, как работает компьютерная память.
+Напиши функцию на Python для поиска простых чисел с комментариями на русском языке.
+Escreva um texto sobre a importância da reciclagem, cerca de 300 palavras.
+Explique como funciona o sistema solar para uma criança.
+Escreva uma carta de reclamação para uma empresa de internet.
+Spiega in italiano come funziona la fotosintesi, in circa 300 parole.
+Scrivi una lettera di presentazione per un lavoro come cameriere in un ristorante.
+Schrijf een kort verhaal over een fietser die verdwaalt in Amsterdam.
+Napisz krótki tekst o zaletach podróżowania pociągiem.
+Viết một đoạn văn ngắn giới thiệu về thành phố Hà Nội.
+İstanbul'u ziyaret edecek biri için kısa bir gezi rehberi yaz.

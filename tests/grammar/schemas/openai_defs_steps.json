@@ -1,0 +1,61 @@
+{
+  "description": "OpenAI structured outputs guide: steps through $defs.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "steps": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/step"
+        }
+      },
+      "final_answer": {
+        "type": "string"
+      }
+    },
+    "$defs": {
+      "step": {
+        "type": "object",
+        "properties": {
+          "explanation": {
+            "type": "string"
+          },
+          "output": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "explanation",
+          "output"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "required": [
+      "steps",
+      "final_answer"
+    ],
+    "additionalProperties": false
+  },
+  "valid": [
+    {
+      "steps": [
+        {
+          "explanation": "e",
+          "output": "o"
+        }
+      ],
+      "final_answer": "f"
+    }
+  ],
+  "invalid": [
+    {
+      "steps": [
+        {
+          "output": "o"
+        }
+      ],
+      "final_answer": "f"
+    }
+  ]
+}
