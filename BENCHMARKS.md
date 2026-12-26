@@ -24,8 +24,12 @@ second.
 <p align="center">
   <img src="docs/readme/stats-n1x.svg" alt="Nibbler-Cascade on the RTX SPARK N1X, a laptop chip with unified memory: the whole model is on the GPU. N1X RTX Spark Blackwell GPU, 48 SMs (sm_121a); 128 GB LPDDR5X, shared with Windows; 2,944 experts all of them on the GPU; 256K context about 20 GB of GPU memory. Speeds: 848 tok/s rewriting a file (800 editing one, 819 in a 40K context); 143 tok/s writing new code (166 with the draft model); 301 tok/s eight requests at once (all together, new code; 256 with four); 19,799 tok/s reading an 8K prompt (app's test, --prompt-4bit; 15,981 in cbench, default); 0.19 s to an agent's next answer (app's test: 340 to 1,320 new tokens a step); 0.06 s to the first token (0.50 s after an 8K prompt)" width="100%">
   <br><br>
-  <img src="docs/readme/stats-rtx4070.svg" alt="Nibbler-Cascade on the RTX 4070 LAPTOP, 8 GB of GPU memory for a 20.9 GB model: GPU, CPU cores and PCIe share the work. RTX 4070 8 GB laptop GPU (Ada, sm_89); i7-13800H 6 P-cores + 8 E-cores, AVX-VNNI; 64 GB DDR5-5200 system memory; 846 experts of 2,944 on the GPU, 64K context. Speeds: 192 tok/s rewriting a file (190 editing one, 157 in a 40K context); 102 tok/s writing new code (4x Magnitude, 2x llama.cpp; prose 102); 119 tok/s thinking, then code (3,072 tokens); 8,632 tok/s reading a 16K prompt (app's test; 6,975 at 8K in cbench); 0.63 s to an agent's next answer (app's test: 340 to 1,320 new tokens a step); 0.15 s to the first token (1.19 s after an 8K prompt)" width="100%">
+  <img src="docs/readme/stats-rtx4070.svg" alt="Nibbler-Cascade on the RTX 4070 LAPTOP, 8 GB of GPU memory for a 20.9 GB model: GPU, CPU cores and PCIe share the work. RTX 4070 8 GB laptop GPU (Ada, sm_89); i7-13800H 6 P-cores + 8 E-cores, AVX-VNNI; 64 GB DDR5-5200 system memory; 853 experts of 2,944 on the GPU, 64K context. Speeds: 506 tok/s rewriting a file (524 editing one, 563 in a 40K context); 98 tok/s writing new code (about 4x Magnitude, 2x llama.cpp; prose 101); 103 tok/s thinking, then code (119 with the draft model); 4,597 tok/s reading an 8K prompt (3,785 at 60K); 5.0 s for a whole rewrite (a header file read and written; 11.9 s with 0.4.13); 1.7 s to the first token after an 8K prompt (0.15 s with a short prompt, 0.4.12)" width="100%">
 </p>
+
+The RTX 4070 laptop's picture shows 0.4.14, which writes rewrites and edits about three times as fast and reads prompts
+15-34 % slower than the 0.4.12 in the tables of this page ([README, Speed](README.md#speed) has its tables). The rest is
+0.4.12.
 
 The released packages of 0.4.12, both measured on the evening of 2026-12-25 with the same tests and the same prompts, one
 request at a time, the better of two runs. Each server ran with its own defaults, so with 256K of context on the N1X and 64K
@@ -49,7 +53,7 @@ on the RTX 4070 laptop:
 | First token, 30-token prompt | 0.06 s | 0.15 s |
 | First token, 8K prompt | 0.50 s | 1.19 s |
 
-In the pictures, what comes from the app's tests or from another setting than the defaults says so.
+In the N1X's picture, what comes from the app's tests or from another setting than the defaults says so.
 
 ## The tests
 

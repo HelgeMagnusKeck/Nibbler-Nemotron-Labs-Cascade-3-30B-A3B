@@ -1,8 +1,10 @@
 # Writes the scoreboards of the README and BENCHMARKS.md, one picture for each laptop, and the checkpoint's card: flat
 # tiles on the banner's dark band. A scoreboard says which laptop it is and what the engine does with it, then the best
 # numbers of the latest benchmark, each keyed by its series colour as on the dashboard (writing blue, reading orange).
-# The numbers are the better of two runs of the released 0.4.12 on 2026-12-25 (BENCHMARKS.md has every one). Change them here
-# and run it again; the second line prints the pictures' alt texts for the two .md files:
+# The N1X's numbers are the better of two runs of the released 0.4.12 on 2026-12-25 (BENCHMARKS.md has every one), the RTX
+# 4070 laptop's the means of two runs of 0.4.14 on 2026-12-26 (README.md, "New in 0.4.14"). Change them here and run it
+# again; the second line prints the pictures' alt texts for the two .md files. The Nibbler App's README shows both
+# scoreboards too (its docs/readme/stats-cascade-*.svg): copy them there.
 #   python docs/readme/stats.py docs/readme
 #   python docs/readme/stats.py --alt
 import os
@@ -33,15 +35,15 @@ BOARDS = {
             ("RTX 4070", "8 GB", "laptop GPU (Ada, sm_89)", "5.8 GB used, PCIe 4.0 x8"),
             ("i7-13800H", "", "6 P-cores + 8 E-cores, AVX-VNNI", "compute the experts the GPU lacks"),
             ("64", "GB", "DDR5-5200 system memory", "12.5 GB of it pinned for experts"),
-            ("846", "experts", "of 2,944 on the GPU, 64K context", "the most used ones, chosen as it writes"),
+            ("853", "experts", "of 2,944 on the GPU, 64K context", "the most used ones, chosen as it writes"),
         ],
         "tiles": [
-            ("192", "tok/s", "rewriting a file", "190 editing one, 157 in a 40K context", "write"),
-            ("102", "tok/s", "writing new code", "4x Magnitude, 2x llama.cpp; prose 102", "write"),
-            ("119", "tok/s", "thinking, then code", "3,072 tokens", "write"),
-            ("8,632", "tok/s", "reading a 16K prompt", "app's test; 6,975 at 8K in cbench", "read"),
-            ("0.63", "s", "to an agent's next answer", "app's test: 340 to 1,320 new tokens a step", "read"),
-            ("0.15", "s", "to the first token", "1.19 s after an 8K prompt", "read"),
+            ("506", "tok/s", "rewriting a file", "524 editing one, 563 in a 40K context", "write"),
+            ("98", "tok/s", "writing new code", "about 4x Magnitude, 2x llama.cpp; prose 101", "write"),
+            ("103", "tok/s", "thinking, then code", "119 with the draft model", "write"),
+            ("4,597", "tok/s", "reading an 8K prompt", "3,785 at 60K", "read"),
+            ("5.0", "s", "for a whole rewrite", "a header file read and written; 11.9 s with 0.4.13", "write"),
+            ("1.7", "s", "to the first token after an 8K prompt", "0.15 s with a short prompt, 0.4.12", "read"),
         ],
     },
 }
