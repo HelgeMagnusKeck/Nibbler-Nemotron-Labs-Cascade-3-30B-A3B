@@ -2,7 +2,7 @@
 
 **Preview:** an early version. Expect rough edges, and changes from one version to the next.
 
-**A 30B mixture-of-experts model on your laptop: 130 to 850 tokens a second on an RTX Spark N1X, 100 to 190 on an
+**A 30B mixture-of-experts model on your laptop: 130 to 850 tokens a second on an RTX Spark N1X, 100 to 520 on an
 RTX 4070 with 8 GB.**
 
 Nibbler-Cascade is a fork of [Nibbler](https://github.com/HelgeMagnusKeck/Nibbler), the NVFP4 inference engine for
@@ -14,9 +14,9 @@ Windows laptop. One source builds a server for each, and each uses its machine i
   at up to 16,000 (18,100 with `--prompt-4bit`). Up to 8 requests are written at the same time.
 - **RTX 4070 laptop** (x64, 8 GB of GPU memory). The checkpoint is 20.9 GB, so it does not fit in the GPU. The GPU holds
   the dense layers and the experts that are used most. The other experts stay in system memory, where the CPU cores
-  compute them, or they are streamed to the GPU over PCIe when a long prompt is read. It writes new code at 102
-  tokens a second, rewrites a file at 192 and reads prompts at up to 6,975. That is 4 to 8 times the writing
-  speed of Magnitude and about twice llama.cpp's on the same laptop ([Speed](#speed)).
+  compute them, or they are streamed to the GPU over PCIe when a long prompt is read. It writes new code at about 100
+  tokens a second, rewrites and edits files at 500 and more, and reads prompts at up to 4,600. That is at least 4 times the
+  writing speed of Magnitude and about twice llama.cpp's on the same laptop ([Speed](#speed)).
 
 The server is one program, with no Python and no CUDA libraries to install, and it loads the model in 6 to 10 seconds. It
 speaks the OpenAI and Anthropic APIs that coding agents use. The HTTP server, the chat APIs and the JSON and network code
@@ -51,13 +51,13 @@ these two machines, with no fallbacks for others.
 | | RTX Spark N1X | RTX 4070 laptop |
 | --- | --- | --- |
 | Writing new code and prose | 130-143 tok/s, new code 166 with the draft model | 100-102 tok/s |
-| Rewriting or editing a file | 770-850 tok/s | 188-192 tok/s |
-| Reading a prompt | 12,100-16,000 tok/s, up to 18,100 with `--prompt-4bit` | 2,800 tok/s at 2K, 4,300 at 4K, 6,100-7,000 from 8K to 60K |
+| Rewriting or editing a file | 770-850 tok/s | 506-524 tok/s |
+| Reading a prompt | 12,100-16,000 tok/s, up to 18,100 with `--prompt-4bit` | 2,300 tok/s at 2K, 3,600 at 4K, 3,800-4,600 from 8K to 60K |
 | First token of a short request | 0.06 s | 0.15 s |
 | Requests at the same time | up to 8 (`--slots`) | 1, further ones wait |
 
 - **Drafts without a second model:** prompt lookup drafts the next tokens from the text so far, or from the request's
-  `prediction`: up to 7 a step on the RTX 4070 laptop, up to 63 on the N1X. They are checked in one step, but only when
+  `prediction`: up to 255 a step on the RTX 4070 laptop, up to 127 on the N1X. They are checked in one step, but only when
   the expected gain beats a plain step. Rewrites and edits keep 88-97 % of the drafts.
 - **Drafts for new text,** optional: a small second model (`--drafter-dir`) makes new code and thinking faster on the N1X.
 
@@ -84,8 +84,13 @@ these two machines, with no fallbacks for others.
 
 **What it does not do**
 
-- **Several requests at once on the RTX 4070 laptop.** Further requests wait in a queue, because the cores and the PCIe
-  link serve one sequence. The N1X writes up to 8 together with `--slots N`.
+- **Several requests at once on the RTX 4070 laptop.** Further requests wait in a queue and are answered one after another.
+  The N1X writes up to 8 together with `--slots N`. The difference is where the model lies:
+  - On the N1X all 2,944 experts are on the GPU. Reading them from memory takes most of the time, and one read serves every
+    request: new code comes at 143 tokens a second for one request, at 196, 256 and 301 in all for 2, 4 and 8.
+  - The RTX 4070's 8 GB hold about 850 of them; the CPU's cores compute the others from system memory, and that is already
+    the slowest part. Different requests mostly need different experts, so each one more would add nearly its full share of
+    that work. Its conversation cache would also take GPU memory from the experts, which slows even a single request.
 - **No images** and no embeddings ([API compatibility](#api-compatibility)).
 
 ## The machines
@@ -108,7 +113,7 @@ And this is how the server fills them:
 | --- | --- | --- |
 | GPU memory | about 20 GB | 5.8 GB (the desktop holds about 0.5 GB of the 8) |
 | Pinned system memory | 0.7 GB | 12.5 GB |
-| Routed experts on the GPU | all 2,944 | 846, and 103 more between prompts |
+| Routed experts on the GPU | all 2,944 | 853, and 97 more between prompts |
 | The other experts | none | computed by the CPU cores (71-76 GB/s from memory), or streamed over PCIe |
 | Context by default | 256K tokens | 64K tokens |
 | Ready after | 8 s | 12 s |
@@ -137,7 +142,8 @@ scale per 16 inputs, calibrated input scales. Everything else is BF16. That is 2
 
 All speeds are tokens per second. The tests are [`tools/cbench.py`](tools/cbench.py): greedy, prompt cache off, prompts made
 from this repository's source code, the same ones on both laptops. The released 0.4.12 ran with each machine's defaults on
-the evening of 2026-12-25, one request at a time, the better of two runs. [BENCHMARKS.md](BENCHMARKS.md) has every run.
+the evening of 2026-12-25, one request at a time, the better of two runs. [BENCHMARKS.md](BENCHMARKS.md) has every run. What
+has changed since then, most of it on the RTX 4070 laptop, is below the tables.
 
 | Writing | Prompt | RTX Spark N1X | RTX 4070 laptop |
 | --- | ---: | ---: | ---: |
@@ -159,6 +165,43 @@ the evening of 2026-12-25, one request at a time, the better of two runs. [BENCH
 | An agent's 5 follow-up turns (1.6-4.7K new tokens each, 19K in the end): time spent reading | 1.21 s | 4.15 s |
 | First token, 30-token prompt | 0.06 s | 0.15 s |
 | First token, 8K-token prompt | 0.50 s | 1.19 s |
+
+**New in 0.4.14 on the RTX 4070 laptop** (2026-12-26). Prompts are read with exact products, so files
+come back with fewer mistakes, and up to 256 copied tokens are checked in one step. Rewrites and edits are written about 2.7
+to 3.4 times as fast; prompts are read 15-34 % slower. "Before" is 0.4.13 in the same session, the same tests as above, each
+value the mean of two runs:
+
+| Writing, tokens per second | Before | New | New, with the draft model |
+| --- | ---: | ---: | ---: |
+| New code | 102 | 98 | 102 |
+| Rewriting a header | 185 | 506 | 448 |
+| Editing a header | 186 | 524 | 485 |
+| Prose | 100 | 101 | 99 |
+| Thinking, then code | 107 | 103 | 119 |
+| Rewriting a header at the end of a 40K-token prompt | 165 | 563 | 561 |
+
+| Reading, tokens per second | 2K | 4K | 8K | 16K | 32K | 60K |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before | 2,818 | 4,244 | 6,696 | 6,362 | 6,347 | 5,736 |
+| New | 2,310 | 3,625 | 4,597 | 4,416 | 4,297 | 3,785 |
+| New, with the draft model | 2,251 | 3,482 | 4,447 | 4,280 | 4,187 | 3,731 |
+
+| Whole request, seconds | Before | New | New, with the draft model |
+| --- | ---: | ---: | ---: |
+| Rewriting a header | 11.9 | 5.0 | 5.6 |
+| Editing a header | 9.1 | 4.1 | 4.0 |
+| Rewriting a header at the end of a 40K-token prompt | 18.8 | 13.3 | 13.5 |
+| Thinking, then code | 29.0 | 30.1 | 26.0 |
+| Reading 32K tokens, a few words as the answer | 5.2 | 7.7 | 7.9 |
+| First token after an 8K prompt | 1.2 | 1.7 | 1.7 |
+
+Differences of 3-4 % are within the noise. In seven edit tasks checked line by line, a reply had 4.2 wrong lines on average
+before and 2.0 now.
+
+**New in 0.4.14 on the N1X** (2026-12-26). One step checks up to 128 copied tokens instead of 64, for 84 instead of 61 ms.
+Long unchanged passages are written faster: one edit of a file (1,500 tokens) at 845 instead of 726 tok/s, another at 1,176 instead of
+919. A rewrite with a change every few lines gains nothing (523 instead of 565 tok/s in the worst case seen). One run each; the
+replies were the same as before.
 
 **More on the N1X.** With the draft model (`--drafter-dir`) it writes new code at 166 and thinking plus code at 188. With
 `--slots 8` it writes 196, 256 and 301 tokens a second in all for 2, 4 and 8 requests of new code at once.
@@ -200,8 +243,8 @@ are quantised to 4 bits with ModelOpt's NVFP4 recipe, in 3 to 5 s. The routed ex
 
 **Drafts from the prompt.** Rewriting and editing repeat long runs of the prompt. The engine looks up the last few
 tokens in the text so far and checks the tokens that followed there, all in one step, only when the expected tokens
-per millisecond beat a plain step. Greedy output equals plain decoding in steps of up to 8 rows; in the N1X's wider
-ones it can differ at a near tie.
+per millisecond beat a plain step. Greedy output equals plain decoding in steps of up to 8 rows; in wider ones
+it can differ at a near tie.
 
 **An 8-bit KV cache.** Each K and V value is an int8 code times a power of two per 64 values, 528 bytes a position
 and layer instead of 1,024. A decoded value is exactly an FP16 value, so decode, verify and prompt read the same
@@ -218,7 +261,7 @@ cores and nothing is streamed.
 **A step that only waits for memory.** A plain step reads 1.87 GB. Its kernels are chained so that each one asks for its
 first weights while the one before it still computes: 7.4 ms a token, where a kernel that only reads would need 6.6.
 
-**Wide steps for copies.** One step reads each weight once for all its rows, so 64 rows cost 65 ms, not 64 times 7.4.
+**Wide steps for copies.** One step reads each weight once for all its rows, so 128 rows cost 84 ms, not 128 times 7.4.
 That is why rewrites gain most here.
 
 **Prompts in 4-bit terms.** The chip multiplies 4-bit numbers natively. The weights go in as stored and each input as the
@@ -231,7 +274,7 @@ weights. Drafts go to whichever request they help most.
 
 ### On the RTX 4070 laptop
 
-**The GPU's share.** Beside the dense layers and the router the GPU keeps as many experts as fit: 846 with a 64K
+**The GPU's share.** Beside the dense layers and the router the GPU keeps as many experts as fit: 853 with a 64K
 context. It starts with the experts that calibration text chose most often. Those are 53 % of the calibration choices, and
 the counts are compiled in (`src/nh/routing_counts.h`). A token then reads about 1.7 GB on the GPU and about 13 MB of
 experts from system memory.
@@ -247,15 +290,18 @@ cold expert is swapped with the weakest hot one through 4 spare GPU blocks, up t
 MoE layer fell from 3.76 to 2.38, and writing rose from 81-85 to 95 tok/s on plain text and from 144 to 171 tok/s
 on rewrites.
 
-**A lent tier.** Between prompts, the prompt reader's 578 MB of GPU workspace is idle, so it holds 103 more experts.
+**A lent tier.** Between prompts, the prompt reader's 545 MB of GPU workspace is idle, so it holds 97 more experts.
 They are copies whose home stays in system memory, so the next prompt simply drops them. Rewrites got 3.2 % faster
 and edits 4.5 %.
 
 **Prompts over PCIe.** In a chunk of 16,384 tokens every expert is used, so each chunk streams every cold expert over PCIe
 once (about 12.5 GB/s) through 32 staging slots, while the GPU computes the layers. For short chunks (up to 4,096
 tokens) the cores take the cold experts that will get the fewest rows. The split is planned per layer from the measured
-speeds of both sides. The products run in FP8 (e4m3, sums in FP16 for every 128 inputs), and attention computes Q·K in
-int8 directly on the 8-bit cache codes.
+speeds of both sides. The products take the inputs in FP16. Up to 0.4.13 they took them in FP8, which reads faster but costs
+rewritten files lines and words. Attention computes Q·K in int8 directly on the 8-bit cache codes.
+
+**Long copies through the same path.** A step that checks more than 8 copied tokens runs through the prompt reader, streamed
+experts and all: 256 tokens take as long as 27 single ones.
 
 **A GPU that stays awake.** About 1.8 s after its last work this GPU drops to low clocks and PCIe gen 1, and the next
 prompt then reads 0.2-0.45 s slower. For 30 s after each request (`--warm-hold`) one sleeping warp keeps the GPU at full
@@ -274,7 +320,7 @@ text, on the RTX 4070 laptop):
 | | Mean KL to BF16 | Median | Same top token |
 | --- | ---: | ---: | ---: |
 | Writing (all 4-bit weights, as served) | 0.182 | 0.076 | 83.5 % |
-| Reading prompts (the RTX 4070's FP8 products) | 0.197 | 0.087 | 83.5 % |
+| Reading prompts (the RTX 4070's FP8 products, its default up to 0.4.13) | 0.197 | 0.087 | 83.5 % |
 
 - The engine equals its own NVFP4 reference to a KL of 8.7e-6 on the RTX 4070 laptop and 7.5e-5 on the N1X, both in the
   most exact prompt form.
@@ -395,8 +441,8 @@ Then point the agent at `http://127.0.0.1:8086/v1` with the model id `nemotron-c
 | `--host-cache-gib N` | 0 | GiB of system memory for conversations that another one pushes out of the GPU's cache: their next turn copies them back instead of reading them again. 1 GiB holds 338K tokens |
 | **Performance** | | |
 | `--copy`, `--no-copy` | on | drafts from the prompt and the text so far; the same tokens |
-| `--copy-wide N` | 64 | N1X only: the most tokens one step checks when the answer repeats earlier text; 0: up to 8 |
-| `--drafter-dir <folder>` | none | a small second model that drafts new text, the same tokens ([latencylabs' DFlash 2 draft model](https://huggingface.co/latencylabs/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2)); takes 0.3 GB of GPU memory, 0.05 more for each further slot, and 0.13 GB of system memory. On the N1X new code is written 14 % and thinking plus code 20 % faster, prose as before; with 4 or more requests at once only thinking gains. Not for the RTX 4070: there rewrites and edits get 16-18 % slower. With 4 or more requests at once a reply can part from the one written alone at a near tie; `--copy-wide 0` rules that out |
+| `--copy-wide N` | 128; laptop 256 | the most tokens one step checks when the answer repeats earlier text; 0: up to 8 |
+| `--drafter-dir <folder>` | none | a small second model that drafts new text, the same tokens ([latencylabs' DFlash 2 draft model](https://huggingface.co/latencylabs/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2)); takes 0.3 GB of GPU memory, 0.06 more for each further slot, and 0.13 GB of system memory. On the N1X new code is written 14 % and thinking plus code 20 % faster, prose as before; with 4 or more requests at once only thinking gains. On the RTX 4070 thinking plus code is written 12-14 % faster, but rewrites and edits up to 11 % slower. With 4 or more requests at once a reply can part from the one written alone at a near tie; `--copy-wide 0` rules that out |
 | `--prompt-4bit`, `--no-prompt-4bit` | off | N1X only: prompts read 11-18 % faster, slightly less exact: the expert layers' inputs as one 4-bit value each instead of the sum of two |
 | `--prompt-chunk N` | 16384 | the largest prompt chunk; 8192 leaves ~140 MB more for experts and reads long prompts slower |
 | `--warm-hold S` | N1X 0, RTX 4070 30 | seconds the GPU is kept at full clocks after each request; 0 off |

@@ -739,7 +739,7 @@ struct Model::Impl {
             bufs.push_back({reinterpret_cast<void**>(&v_yexp), vr * kTopK * kHidden * 4});
         } else {
             bufs.push_back({reinterpret_cast<void**>(&v_list), kMaxRows * kTopK * 4ull});
-            bufs.push_back({reinterpret_cast<void**>(&v_w), kMaxRows * kTopK * kMaxRows * 4ull});
+            bufs.push_back({reinterpret_cast<void**>(&v_w), kMaxRows * kTopK * 2 * 4ull});
             bufs.push_back({reinterpret_cast<void**>(&v_hh), static_cast<uint64_t>(kMaxRows) * kTopK * kMaxRows * kInter * 4});
             bufs.push_back({reinterpret_cast<void**>(&v_yexp), static_cast<uint64_t>(kMaxRows) * kTopK * kMaxRows * kHidden * 4});
         }
@@ -885,7 +885,7 @@ struct Model::Impl {
         mem.ram_experts = kMoeLayers * kExperts - n_hot;
         mem.embedding = static_cast<uint64_t>(kVocab) * kHidden * 2;
         mem.cold_experts = static_cast<uint64_t>(mem.ram_experts) * kExpertBytes;
-        mem.buffers += sizeof(MoeJob) + sizeof(MoeDone) + sizeof(MoeHint) + kVerifyRows * sizeof(SampleOut);
+        mem.buffers += sizeof(MoeJob) + sizeof(MoeDone) + sizeof(MoeHint) + kCopyRows * sizeof(SampleOut);
         if constexpr (kRowSteps)
             mem.buffers += sizeof(VerifyIn) + sizeof(StepIn) + (slots > 1 ? SlotBatch::pinned_bytes() : 0);
         mem.staging = r8_bytes(kVocab, kHidden);
@@ -1164,8 +1164,8 @@ struct Model::Impl {
         // mapped words for the handoff and the token
         CK(cudaHostAlloc(reinterpret_cast<void**>(&job), sizeof(MoeJob), cudaHostAllocMapped | cudaHostAllocPortable));
         CK(cudaHostAlloc(reinterpret_cast<void**>(&done), sizeof(MoeDone), cudaHostAllocMapped | cudaHostAllocPortable));
-        CK(cudaHostAlloc(reinterpret_cast<void**>(&sout), kVerifyRows * sizeof(SampleOut), cudaHostAllocMapped | cudaHostAllocPortable));
-        std::memset(sout, 0, kVerifyRows * sizeof(SampleOut));
+        CK(cudaHostAlloc(reinterpret_cast<void**>(&sout), kCopyRows * sizeof(SampleOut), cudaHostAllocMapped | cudaHostAllocPortable));
+        std::memset(sout, 0, kCopyRows * sizeof(SampleOut));
         if constexpr (kRowSteps) {
             CK(cudaHostAlloc(reinterpret_cast<void**>(&vin), sizeof(VerifyIn), cudaHostAllocMapped | cudaHostAllocPortable));
             std::memset(vin, 0, sizeof(VerifyIn));
@@ -1251,6 +1251,49 @@ struct Model::Impl {
         maps.clear();   // the mapping is no longer needed
         return {};
     }
+
+#ifdef FP4_NH_PREFILL
+    // Model::verify of more than kVerifyRows rows, the laptop's: through the prompt path (PrefillRunner::run_wide), whose
+    // memory the lent experts give back first. The drafts are in ids already, prompt_end behind them.
+    Result<void> verify_wide(std::span<const int32_t> drafts, std::vector<int32_t>& out) {
+        const int k = static_cast<int>(drafts.size()), p = position;
+        drop_lent();
+        refresh_cold_rank();
+        if (drafter) FP4_TRY(drafter->prompt_begin(p, p + k + 1, 0));
+        FP4_TRY(runner->run_wide(p, k + 1));
+        if (drafter) drafter->prompt_end();
+        // The head a block of rows at a time: nothing behind the first wrong draft is needed.
+        const int per = std::min(64, runner->head_rows());
+        int a = 0;   // the drafts kept
+        for (int r0 = 0; r0 <= k; r0 += per) {
+            const int r = std::min(per, k + 1 - r0);
+            const float* lg = runner->head(norm_f, lm_head, r0, r);
+            for (int i = 0; i < r; ++i)
+                sample_next(lg + static_cast<size_t>(i) * kVocab, kVocab, sparams, ids, pos, prompt_end, dev(sout + r0 + i), stream);
+            CK(cudaStreamSynchronize(stream));
+            while (a < std::min(k, r0 + r) && sout[a].token == drafts[a]) ++a;
+            if (a >= r0 + r) continue;   // all of the block kept, and there is another
+            CK(cudaMemcpyAsync(logits, lg + static_cast<size_t>(a - r0) * kVocab, kVocab * 4ull, cudaMemcpyDeviceToDevice, stream));
+            break;
+        }
+        out.insert(out.end(), drafts.begin(), drafts.begin() + a);
+        const int next = sout[a].token, np = p + a + 1;
+        out.push_back(next);
+        if (a < k) {
+            CK(cudaMemcpyAsync(ids + np, &next, 4, cudaMemcpyHostToDevice, stream));
+            CK(cudaMemcpyAsync(prompt_end, &np, 4, cudaMemcpyHostToDevice, stream));
+            set_pos(pos, np, stream);
+            runner->rollback_wide(a + 1);
+            if (drafter) drafter->restore(np);
+        }
+        CK(cudaStreamSynchronize(stream));
+        lend_open = n_lend > 0;
+        route_rows = 0;
+        position = np;
+        logits_row = 0;
+        return {};
+    }
+#endif
 
     static SampleParams greedy() {
         SampleParams p{};
@@ -1956,7 +1999,7 @@ struct Model::Impl {
                                   r * kHidden, kHidden, r, Epi::store, stream);
                 if (cores) moe_wait(ddone, counter, stream);
                 if (sside) cudaStreamWaitEvent(stream, sjoin, 0);
-                moe_combine_rows(x, sho, v_yexp, v_w, v_n, ddone, r, stream);
+                moe_combine_rows(x, sho, v_yexp, v_w, ddone, r, stream);
                 break;
             }
             }
@@ -2069,7 +2112,9 @@ struct Model::Impl {
         split(xn, kHidden, xs_a, stream);
         product(lm_head, xn, xs_a, logits, kVocab, Epi::store, stream);
         mark("head");
-        sample_rows(logits, kVocab, r, sparams, ids, pos, prompt_end, dev(sout), stream);
+        for (int t = 0; t < r; t += kSampleRows)   // a call goes on at the place and draw where the one before ended
+            sample_rows(logits + static_cast<size_t>(t) * kVocab, kVocab, std::min(kSampleRows, r - t), sparams, ids, pos,
+                        prompt_end, dev(sout + t), stream);
         verify_accept(dev(vin), dev(sout), r, ids, pos, prompt_end, sparams, vctl, stream);
         mark("sample");
     }
@@ -2645,7 +2690,7 @@ Result<void> Model::verify(std::span<const int32_t> drafts, std::vector<int32_t>
     const int k = static_cast<int>(drafts.size());
 #ifdef FP4_NH_PREFILL
     if (!m.runner) return fail("verify needs the prompt path");
-    if (k < 1 || k >= max_draft_rows()) return fail("verify {} drafts (1 .. {})", k, max_draft_rows() - 1);
+    if (k < 1 || k >= most_rows()) return fail("verify {} drafts (1 .. {})", k, most_rows() - 1);
     if (m.position + k + 2 >= m.opt.max_ctx) return fail("the context is full");
 #ifdef NIBBLER_N1X
     const bool rows = m.chain && k + 1 <= kMaxRows;   // rows.cu's chain takes the waiting tokens itself, but not verify.cu's
@@ -2683,6 +2728,7 @@ Result<void> Model::verify(std::span<const int32_t> drafts, std::vector<int32_t>
     CK(cudaMemcpyAsync(m.ids + p + 1, drafts.data(), static_cast<size_t>(k) * 4, cudaMemcpyHostToDevice, m.stream));
     const int end = p + k + 1;   // rows 0 .. k-1 predict positions whose ids are the drafts: the sampler keeps them
     CK(cudaMemcpyAsync(m.prompt_end, &end, 4, cudaMemcpyHostToDevice, m.stream));
+    if (k + 1 > kVerifyRows) return m.verify_wide(drafts, out);
     m.swap_tick();
     if (m.opt.verify_graph && m.runner->state_copy()) {
         auto g = m.verify_graph(k + 1);
@@ -2722,6 +2768,19 @@ Result<void> Model::verify(std::span<const int32_t> drafts, std::vector<int32_t>
     (void)out;
     return fail("verify {} drafts: built without the prompt path", k);
 #endif
+}
+
+void Model::prompt_exact_parts([[maybe_unused]] int parts) {
+#ifdef FP4_NH_PREFILL
+    if (impl_->runner) impl_->runner->exact_parts(parts);
+#endif
+}
+
+int Model::most_rows() const {
+#ifdef FP4_NH_PREFILL
+    if (impl_->runner) return std::max(kVerifyRows, impl_->runner->wide_rows());
+#endif
+    return kVerifyRows;
 }
 
 bool Model::has_drafter() const { return impl_->drafter != nullptr; }

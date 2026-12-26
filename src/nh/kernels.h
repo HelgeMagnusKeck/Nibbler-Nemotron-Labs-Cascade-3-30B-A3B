@@ -107,12 +107,14 @@ void moe_wait(const MoeDone* done, const uint32_t* counter, cudaStream_t s);
 void moe_combine(float* x, const float* shared, const float* yexp, const float* gpu_w, const int* gpu_n,
                  const MoeDone* done, cudaStream_t s);
 // A verify step's GPU experts: the unique ones of the rows' top 6 (ids/wts [rows][6], gpu_slot the layer's table) as
-// slots in list[*count], and w[u][kMaxRows] the routing weight of expert u in each row (0 where not chosen).
+// slots in list[*count], and w[r][kTopK] for each row's choices, in their order, the weight and the place in the list
+// as a float (weight 0: an expert of the cores).
 void moe_hot_rows(const int* ids, const float* wts, int rows, const int16_t* gpu_slot, int* list, int* count, float* w,
                   cudaStream_t s);
-// x[r] += shared[r] + done->y[r] + sum_u w[u][r] * yexp[u][r], yexp [count][rows][2688].
-void moe_combine_rows(float* x, const float* shared, const float* yexp, const float* w, const int* count,
-                      const MoeDone* done, int rows, cudaStream_t s);
+// x[r] += shared[r] + done->y[r] + the sum of weight * yexp[place][r] over w[r], added as moe_combine adds one row's;
+// yexp [count][rows][2688].
+void moe_combine_rows(float* x, const float* shared, const float* yexp, const float* w, const MoeDone* done, int rows,
+                      cudaStream_t s);
 
 // Greedy: ids[*pos + 1] = argmax logits unless that position is still in the prompt (< *prompt_end); always to
 // *host_out (mapped); then *pos += 1.

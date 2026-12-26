@@ -275,6 +275,10 @@ constexpr double kThinMargin = 0.6;           // the cores' budget 1/(1+0.6) of 
 
 }  // namespace
 
+constexpr uint64_t kConvBytes = static_cast<uint64_t>(kMambaLayers) * kMConv * 3 * 4;
+constexpr uint64_t kSsmBytes = static_cast<uint64_t>(kMambaLayers) * kMHeads * kMHeadDim * kMState * 4;
+constexpr int kWideKeep = kMConv + kMHeads;   // what conv and scan read of an in_proj output
+
 struct PrefillRunner::Impl {
     PrefillCtx c;
     Sizes sz;
@@ -311,7 +315,19 @@ struct PrefillRunner::Impl {
     float* zx_keep = nullptr;    // verify steps: [Mamba layer][kMaxRows][10304] in_proj outputs for rollback()
     uint8_t *q8 = nullptr, *q8s = nullptr, *q8r = nullptr;   // Sizes::f8: the products' X (layout()) ...
     uint8_t *sx8 = nullptr, *sxs = nullptr, *sxr = nullptr;   // ... and its scales, x_scales(k) bytes a row
-    bool f8on() const { return q8 && !small; }
+    bool f8on() const { return q8 && !small && !wide; }
+    // Parts of the FP8 form computed exactly instead (exact_parts()): 1 Mamba, 2 attention, 4 the shared expert, 8 the
+    // routed experts. 4 and 8 read xh, which holds one sub-chunk: only for chunks that fit in one.
+    int exact = 0;
+    bool half_out = std::getenv("NIBBLER_NO_HALF_OUT") == nullptr;   // moe(): ex16
+    bool dense_exact = false;    // dense(): this layer's part is one of them
+    // run_wide(): in this chunk every product is exact and the scans' inputs are kept
+    bool wide = false;
+    int wide_cap = 0;            // the most rows of such a chunk
+    uint8_t* wide_state = nullptr;   // the Mamba states before it
+    float* wide_keep = nullptr;      // [Mamba layer][wide_cap][kWideKeep]: xBC and dt of each in_proj output
+    uint64_t u_bytes = 0;
+    GemmAcc sums() const { return wide ? GemmAcc::f32 : acc; }
     int moe_terms() const { return kN4 && sz.moe4 ? 1 : 2; }   // the terms of X in the MoE layers' products
     // a sub-chunk's normalised rows: in the FP8 form xh holds one sub-chunk (a verify step fits in one)
     __half* xrow(int r0) const { return sz.f8 ? xh : xh + static_cast<size_t>(r0) * kHidden; }
@@ -328,11 +344,11 @@ struct PrefillRunner::Impl {
     // with zx16: dt in the same product as z and xBC (NIBBLER_DT_APART=1: a product of its own, 8 blocks, A B runs)
     bool dtsplit = kN4 || std::getenv("NIBBLER_DT_APART") == nullptr;
     void dense(const R8& w, const __half* in, int ldx, int r, void* y, int ldy, GemmEpi epi, cudaStream_t s) {
-        if (f8on()) {
+        if (f8on() && !dense_exact) {
             x_quant(in, ldx, r, w.k, q8s, sxs, s);
             x_product(w, q8s, sxs, r, y, ldy, epi, s);
         } else {
-            gemm_r8(w, in, ldx, r, y, ldy, epi, s, acc);
+            gemm_r8(w, in, ldx, r, y, ldy, epi, s, sums());
         }
     }
     bool small = false;          // this chunk is a verify step (cold experts on the cores)
@@ -507,6 +523,25 @@ struct PrefillRunner::Impl {
         took_rows = 0;
     }
 
+    // Wide verify steps learn apart from prompts: their few rows cost the cores more each, and what they taught moved
+    // the split of the next prompt, whose FP8 products give another state for another split (LEVERS.md, 2026-12-26).
+    // They start from the prompts' counts. The stream is idle here: the last cores' job is done.
+    struct Learnt { std::vector<float> hist; double hist_tokens = 0, row_us = kCoreRowUs, row_bias = kRowBias0, chunk_pred = 0, chunk_rows = 0; };
+    Learnt apart;
+    bool learnt_wide = false;
+    void learn_apart() {
+        if (wide == learnt_wide) return;
+        account_took();
+        if (wide) apart.hist = hist, apart.hist_tokens = hist_tokens;
+        std::swap(hist, apart.hist);
+        std::swap(hist_tokens, apart.hist_tokens);
+        std::swap(row_us, apart.row_us);
+        std::swap(row_bias, apart.row_bias);
+        std::swap(chunk_pred, apart.chunk_pred);
+        std::swap(chunk_rows, apart.chunk_rows);
+        learnt_wide = wide;
+    }
+
     // Per layer, the cold experts the cores take for a chunk of m rows: those predicted to have the fewest rows, as
     // long as the cores' time stays below the PCIe time of the experts left to stream. Returns the streamed share.
     double plan_rows(int m) {
@@ -593,7 +628,8 @@ struct PrefillRunner::Impl {
         constexpr size_t kSxH = x_scales(kHidden);
         // The FP8 form without the cores: the norm and the router over the whole chunk at once (no xn, no fp16 rows;
         // a 1024-row sub-chunk gave the router 16 blocks for 36 SMs)
-        const bool whole = f8on() && normq8 && norm_w && !cores;
+        const bool whole = f8on() && normq8 && norm_w && !cores && !(exact & 12);
+        dense_exact = (exact & 4) != 0;
         if (whole) {
             x_norm_router(x, L.norm, L.router, m, q8, sx8, rinv, logits, s, moe_terms());
             mark(ph_router);
@@ -603,13 +639,13 @@ struct PrefillRunner::Impl {
             __half* hr = xrow(r0);
             const bool nq = f8on() && normq8;   // the norm writes the experts' e4m3 rows (hr only for the cores)
             if (nq)
-                rmsnorm_rows_q8(x + static_cast<size_t>(r0) * kHidden, L.norm, r, xn, cores ? hr : nullptr,
+                rmsnorm_rows_q8(x + static_cast<size_t>(r0) * kHidden, L.norm, r, xn, cores || (exact & 12) ? hr : nullptr,
                                 q8 + static_cast<size_t>(r0) * kHidden, reinterpret_cast<float*>(sx8 + static_cast<size_t>(r0) * kSxH), s);
             else
                 rmsnorm_rows(x + static_cast<size_t>(r0) * kHidden, L.norm, r, xn, hr, s);
             router_rows(L.router, xn, r, logits + static_cast<size_t>(r0) * kExperts, s);
             mark(ph_router);
-            if (sz.f8 && !small) {
+            if (f8on()) {
                 if (!nq)
                     x_quant(hr, kHidden, r, kHidden, q8 + static_cast<size_t>(r0) * kHidden,
                                   sx8 + static_cast<size_t>(r0) * kSxH, s);
@@ -620,7 +656,7 @@ struct PrefillRunner::Impl {
                 mark(ph_quant);
             }
         }
-        if (cores && !sz.f8) {
+        if (cores && (!sz.f8 || wide)) {   // (a wide verify step's rows are one sub-chunk: all in xh)
             quant_rows_mapped(xh, m, rq_d, rc_d, rs_d, s);
             mark(ph_quant);
         }
@@ -638,7 +674,7 @@ struct PrefillRunner::Impl {
         // the shared expert while the host waits for the counts
         // the FP8 form: q8 holds the chunk's MoE input (the shared expert and every batch read it)
         const bool fuse = kN4 && whole && l + 1 < kLayers && layer_kind(l + 1) != Kind::moe;   // the shared expert's output and the next norm go into the last combine
-        if (f8on() && !sh_sub) {
+        if (f8on() && !sh_sub && !dense_exact) {
             for (int r0 = 0; r0 < m; r0 += sh_rows) {
                 const int r = std::min(sh_rows, m - r0);
                 x_product_q(L.sh_up, q8 + static_cast<size_t>(r0) * kHidden, sx8 + static_cast<size_t>(r0) * kSxH, r,
@@ -653,12 +689,12 @@ struct PrefillRunner::Impl {
         } else {
             for (int r0 = 0; r0 < m; r0 += q) {
                 const int r = std::min(q, m - r0);
-                if (f8on())
+                if (f8on() && !dense_exact)
                     x_product(L.sh_up, q8 + static_cast<size_t>(r0) * kHidden, sx8 + static_cast<size_t>(r0) * kSxH, r,
                                sh16, kSharedInter, GemmEpi::relu2_f16, s);
                 else
                     gemm_r8(L.sh_up, xh + static_cast<size_t>(r0) * kHidden, kHidden, r, sh16, kSharedInter,
-                            GemmEpi::relu2_f16, s, acc);
+                            GemmEpi::relu2_f16, s, sums());
                 dense(L.sh_down, sh16, kSharedInter, r, x + static_cast<size_t>(r0) * kHidden, kHidden, GemmEpi::add_f32, s);
             }
         }
@@ -697,6 +733,15 @@ struct PrefillRunner::Impl {
         // together (up to combine_batches of them): [pend0, pend0 + pend) is waiting in outq, its scales in outs.
         const int pend_cap = combine * sz.max_batch_rows;
         uint8_t* const outq = reinterpret_cast<uint8_t*>(out32);
+        // the FP8 form's u has a verify step's few fp16 rows before out32: a wide one's need more
+        const bool ex8 = f8on() && !(exact & 8);
+        // The exact form's outputs in fp16 where it runs alone: two batches' in the room of one in fp32, added to x together.
+        const bool ex16 = !sz.f8 && !small && !wide && half_out;
+        const int cap16 = 2 * sz.max_batch_rows;
+        float* const o32 = wide || (f8on() && !ex8)
+                               ? reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(rh16) +
+                                                          al(static_cast<uint64_t>(std::min(m * kTopK, sz.max_batch_rows)) * kInter * 2))
+                               : out32;
         uint8_t* const outs = outq + static_cast<size_t>(pend_cap) * kOutRow;
         int pend0 = 0, pend = 0;
         auto flush = [&](bool end = false) {
@@ -705,7 +750,8 @@ struct PrefillRunner::Impl {
                 x_ready = l + 1;
                 mark(ph_combine);
             } else if (pend > 0) {
-                x_combine(x, inv, wts6, m, outq, outs, pend0, pend0 + pend, s);
+                if (ex16) combine_rows(x, inv, wts6, m, reinterpret_cast<const __half*>(out32), pend0, pend0 + pend, s);
+                else x_combine(x, inv, wts6, m, outq, outs, pend0, pend0 + pend, s);
                 mark(ph_combine);
             }
             pend = 0;
@@ -755,7 +801,7 @@ struct PrefillRunner::Impl {
             const int c1 = c0 + rows;
             if (small && ng > 0) CK(cudaMemsetAsync(out32, 0, static_cast<size_t>(c1 - c0) * kHidden * 4, s));
             if (ng > 0) {
-                const int nt = gemm_grouped_tiles(gu, ng, tiles_host, f8on() ? kGemmTileRowsF8 : kGemmTileRows);
+                const int nt = gemm_grouped_tiles(gu, ng, tiles_host, ex8 ? kGemmTileRowsF8 : kGemmTileRows);
                 if (static_cast<int>(tiles_host.size()) > kMaxTileInts) return fail("prefill: tile list too long");
                 int* tp = pin<int>(tiles_host.size());
                 if (!tp) return fail("prefill: pinned arena full");
@@ -763,8 +809,8 @@ struct PrefillRunner::Impl {
                 CK(cudaMemcpyAsync(tiles, tp, tiles_host.size() * 4, cudaMemcpyHostToDevice, s));
                 CK(cudaMemcpyAsync(groups, gu, 2 * kExperts * sizeof(GemmGroup), cudaMemcpyHostToDevice, s));
                 // f16 sums only on well-filled tiles (gemm.h: slower than f32 on sparse ones)
-                const GemmAcc ga = 2 * (c1 - c0) >= nt * kGemmTileRows ? acc : GemmAcc::f32;
-                if (f8on()) {
+                const GemmAcc ga = 2 * (c1 - c0) >= nt * kGemmTileRows ? sums() : GemmAcc::f32;
+                if (ex8) {
                     if (pend > 0 && (pend0 + pend != c0 || c1 - pend0 > pend_cap)) flush();
                     if (pend == 0) pend0 = c0;
                     // relu2 straight into the down product's e4m3 X (the bytes of relu2_f16 + gemm_quant_x8)
@@ -779,11 +825,20 @@ struct PrefillRunner::Impl {
                     gemm_r8_grouped(groups, kInter, kHidden, tiles, nt, xh, kHidden, gather + c0, rh16, kInter,
                                     GemmEpi::relu2_f16, s, ga);
                     mark(ph_up);
-                    gemm_r8_grouped(groups + kExperts, kHidden, kInter, tiles, nt, rh16, kInter, nullptr, out32, kHidden,
-                                    GemmEpi::store_f32, s, ga);
-                    mark(ph_down);
-                    combine_rows(x, inv, wts6, m, out32, c0, c1, s);
-                    mark(ph_combine);
+                    if (ex16) {
+                        if (pend > 0 && (pend0 + pend != c0 || c1 - pend0 > cap16)) flush();
+                        if (pend == 0) pend0 = c0;
+                        gemm_r8_grouped(groups + kExperts, kHidden, kInter, tiles, nt, rh16, kInter, nullptr,
+                                        reinterpret_cast<__half*>(out32) + static_cast<size_t>(c0 - pend0) * kHidden, kHidden, GemmEpi::store_f16, s, ga);
+                        mark(ph_down);
+                        pend = c1 - pend0;
+                    } else {
+                        gemm_r8_grouped(groups + kExperts, kHidden, kInter, tiles, nt, rh16, kInter, nullptr, o32, kHidden,
+                                        GemmEpi::store_f32, s, ga);
+                        mark(ph_down);
+                        combine_rows(x, inv, wts6, m, o32, c0, c1, s);
+                        mark(ph_combine);
+                    }
                 }
             }
             for (const int sl : used_slots) {
@@ -822,6 +877,7 @@ struct PrefillRunner::Impl {
         pused = 0;
         copy_next = consumed = 0;
         if (!small) {
+            learn_apart();
             plan_chunk(m);
             // plan_rows' predictor forgets older chunks; this chunk's counts come in layer by layer (moe)
             const double keep = std::exp2(-m / kHistHalfTokens);
@@ -854,7 +910,8 @@ struct PrefillRunner::Impl {
                 float* xr = x + static_cast<size_t>(r0) * kHidden;
                 __half* hr = xrow(r0);
                 // nq: the norm writes the next product's e4m3 X (q8s / sxs) and the product reads it as it is
-                const bool nq = f8on() && normq8, have = x_ready == l;   // have: the MoE layer before wrote it
+                dense_exact = (exact & (kind == Kind::mamba ? 1 : 2)) != 0;
+                const bool nq = f8on() && normq8 && !dense_exact, have = x_ready == l;   // have: the MoE layer before wrote it
                 const uint8_t* const xi = have ? q8 + static_cast<size_t>(r0) * kHidden : q8s;
                 const uint8_t* const xs = have ? sx8 + static_cast<size_t>(r0) * x_scales(kHidden) : sxs;
                 if (have)
@@ -915,6 +972,9 @@ struct PrefillRunner::Impl {
                         x_product(L.in_proj, xi, xs, r, z, kMInProj, GemmEpi::store_f32, s);
                     else
                         dense(L.in_proj, hr, kHidden, r, z, kMInProj, GemmEpi::store_f32, s);
+                    if (wide)
+                        CK(cudaMemcpy2DAsync(wide_keep + static_cast<size_t>(ls) * wide_cap * kWideKeep, kWideKeep * 4, z + kMInner,
+                                             kMInProj * 4, kWideKeep * 4, static_cast<size_t>(r), cudaMemcpyDeviceToDevice, s));
                     mark(ph_in);
                     mamba_conv_rows(L.mw, z, r, conv, xbc, s);
                     mark(ph_conv);
@@ -971,6 +1031,13 @@ struct PrefillRunner::Impl {
                 }
             }
             tap(l, p0, m);
+        }
+        if (!small) {
+            // Copies of experts no row chose: no batch waited for them, and the staging slots are lent to other experts
+            // and hold a verify step's state copy as soon as the stream is done. A short chunk has many: late ones
+            // wrote over lent experts (wrong words in copied text, 2026-12-26).
+            CK(cudaEventRecord(ev_embed, cs));
+            CK(cudaStreamWaitEvent(s, ev_embed, 0));
         }
         if (last_x) CK(cudaMemcpyAsync(last_x, x + static_cast<size_t>(m - 1) * kHidden, kHidden * 4, cudaMemcpyDeviceToDevice, s));
         CK(cudaGetLastError());
@@ -1061,6 +1128,21 @@ Result<std::unique_ptr<PrefillRunner>> PrefillRunner::create(const PrefillCtx& c
         m.sxr = gpu + l.sxr;
         m.sy = gpu + l.sy;
         m.sys = gpu + l.sys;
+    }
+    m.u_bytes = l.u_bytes;
+    if constexpr (kCopyRows > kVerifyRows) {
+        // A wide verify step uses its own rows of x, xh and u. The scans' inputs go behind its rows of x, the states
+        // where the FP8 form's X lies (without that form, behind its rows of xh).
+        const uint64_t keep = al(static_cast<uint64_t>(kCopyRows) * kHidden * 4), row = static_cast<uint64_t>(kMambaLayers) * kWideKeep * 4, rows16 = al(static_cast<uint64_t>(kCopyRows) * kHidden * 2);
+        const uint64_t moe = al(static_cast<uint64_t>(kCopyRows) * kTopK * kInter * 2) + static_cast<uint64_t>(kCopyRows) * kTopK * kHidden * 4;
+        const uint64_t state = sz.f8 ? l.q8 : l.xh + rows16, state_end = sz.f8 ? l.total : l.logits;
+        if (kCopyRows <= sz.sub_rows && kCopyRows * kTopK <= sz.max_batch_rows && moe <= l.u_bytes &&
+            keep + 2 * kVerifyRows * row <= l.xh - l.x &&   // (a short context has short chunks: fewer rows then)
+            state + kConvBytes + kSsmBytes <= state_end) {
+            m.wide_cap = static_cast<int>(std::min<uint64_t>(kCopyRows, (l.xh - l.x - keep) / row));
+            m.wide_keep = reinterpret_cast<float*>(gpu + l.x + keep);
+            m.wide_state = gpu + state;
+        }
     }
     CK(cudaStreamCreateWithFlags(&m.cs, cudaStreamNonBlocking));
     CK(cudaHostAlloc(reinterpret_cast<void**>(&m.parena), kPinnedArena + 4096, cudaHostAllocDefault));
@@ -1160,11 +1242,6 @@ std::string PrefillRunner::report() const {
     return r;
 }
 
-namespace {
-constexpr uint64_t kConvBytes = static_cast<uint64_t>(kMambaLayers) * kMConv * 3 * 4;
-constexpr uint64_t kSsmBytes = static_cast<uint64_t>(kMambaLayers) * kMHeads * kMHeadDim * kMState * 4;
-}  // namespace
-
 std::vector<std::pair<uint64_t, uint64_t>> PrefillRunner::idle_ranges(const Sizes& sz0, int max_ctx) {
     const Sizes sz = normal(sz0);
     const Layout l = layout(sz, max_ctx);
@@ -1216,6 +1293,49 @@ void PrefillRunner::rollback(int rows) {
         mamba_conv_rows(L.mw, z, rows, conv, m.xbc, m.c.stream);
         mamba_scan_rows(L.mw, z, m.xbc, rows, ssm, m.c.stream);
     }
+}
+
+void PrefillRunner::exact_parts(int parts) { impl_->exact = parts; }
+
+int PrefillRunner::wide_rows() const { return impl_->wide_cap; }
+
+Result<void> PrefillRunner::run_wide(int p0, int n) {
+    Impl& m = *impl_;
+    if (n < 1 || n > m.wide_cap) return fail("a wide verify step of {} rows (at most {})", n, m.wide_cap);
+    CK(cudaMemcpyAsync(m.wide_state, m.c.conv, kConvBytes, cudaMemcpyDeviceToDevice, m.c.stream));
+    CK(cudaMemcpyAsync(m.wide_state + kConvBytes, m.c.ssm, kSsmBytes, cudaMemcpyDeviceToDevice, m.c.stream));
+    m.wide = true;
+    Result<void> r = m.chunk(p0, n, nullptr);
+    m.wide = false;
+    return r;
+}
+
+void PrefillRunner::rollback_wide(int rows) {
+    Impl& m = *impl_;
+    cudaStream_t s = m.c.stream;
+    cudaMemcpyAsync(m.c.conv, m.wide_state, kConvBytes, cudaMemcpyDeviceToDevice, s);
+    cudaMemcpyAsync(m.c.ssm, m.wide_state + kConvBytes, kSsmBytes, cudaMemcpyDeviceToDevice, s);
+    for (int l = 0; l < kLayers; ++l) {
+        if (layer_kind(l) != Kind::mamba) continue;
+        const int ls = layer_slot(l);
+        const LayerW& L = m.c.layers[l];
+        cudaMemcpy2DAsync(m.zx + kMInner, kMInProj * 4, m.wide_keep + static_cast<size_t>(ls) * m.wide_cap * kWideKeep, kWideKeep * 4,
+                          kWideKeep * 4, static_cast<size_t>(rows), cudaMemcpyDeviceToDevice, s);
+        mamba_conv_rows(L.mw, m.zx, rows, m.c.conv + static_cast<size_t>(ls) * kMConv * 3, m.xbc, s);
+        mamba_scan_rows(L.mw, m.zx, m.xbc, rows, m.c.ssm + static_cast<size_t>(ls) * kMHeads * kMHeadDim * kMState, s);
+    }
+}
+
+int PrefillRunner::head_rows() const {
+    return static_cast<int>(std::min<uint64_t>(impl_->u_bytes / (kVocab * 4ull), static_cast<uint64_t>(impl_->wide_cap)));
+}
+
+const float* PrefillRunner::head(const float* norm, const R8& lm_head, int r0, int r) {
+    Impl& m = *impl_;
+    float* y = m.xn;   // the start of u
+    rmsnorm_rows(m.x + static_cast<size_t>(r0) * kHidden, norm, r, nullptr, m.xh, m.c.stream);
+    gemm_r8(lm_head, m.xh, kHidden, r, y, kVocab, GemmEpi::store_f32, m.c.stream, GemmAcc::f32);
+    return y;
 }
 
 const PrefillRunner::Stats& PrefillRunner::stats() const { return impl_->st; }

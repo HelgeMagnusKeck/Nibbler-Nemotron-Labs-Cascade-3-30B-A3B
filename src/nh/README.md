@@ -29,11 +29,11 @@ server's `Engine`. Every figure below was measured on that laptop, but for the s
 | `fattn/` | Prompt attention: flash attention with Q·K in int8 on the 8-bit cache codes and P·V summed in FP16 |
 | `sample/` | The sampler at the end of the decode graph: penalties, top-k, temperature, top-p, min-p, a seeded draw, logprobs; on the N1X also for all rows of a verify step in one call |
 | `kv8.cuh` | The 8-bit KV cache: an int8 code times a power of two per 64 values |
-| `verify.h` / `verify.cu` | N1X only: the kernels of a verify step of up to 64 rows (see "On the N1X"); up to 8 rows `rows.cu` runs instead |
+| `verify.h` / `verify.cu` | N1X only: the kernels of a verify step of up to 128 rows (see "On the N1X"); up to 8 rows `rows.cu` runs instead |
 | `slots.h` / `slots.cu` | N1X only: the kernels of a step for several requests that ask whose a row is: states, attention over a cache of its own for each |
 | `batch.h` / `batch.cpp` | `SlotBatch`: that step as graphs, and the host's books: which row is whose, what was kept (see "Several requests at once") |
 | `share_rows.h` | Which requests' drafts such a step checks, and what it costs |
-| `draft.h` | `Drafter`: which tokens to draft from earlier text and how many, only where they are expected to pay. The laptop: `ngram_draft` and `DraftPolicy`; the N1X: `CopyDrafter` |
+| `draft.h` | `Drafter`: which tokens to draft from earlier text and how many, only where they are expected to pay. `CopyDrafter` on both machines, each with its own table of step costs (`StepCost`) |
 | `dflash/` | The DFlash 2 draft model (`--drafter-dir`); `many.cu`: its pass for several requests (N1X); `share.h`: who drafts a round, the text itself or this model, and how much of it to check |
 | `warm.h` / `warm.cu` | Keeps the laptop's GPU at full clocks between requests (`--warm-hold`) |
 | `routing_counts.h` | Calibration counts per (MoE layer, expert), which choose the GPU's first experts (`tools/gen_routing_counts.py`) |
@@ -52,18 +52,18 @@ hot set and the prompt path's streaming move experts freely.
 
 With a 64K context the server holds:
 
-- **On the GPU, 5.80 GB:** the dense layers at 4 bits (Mamba, attention, the shared expert and the head; the router
-  stays BF16 as stored), 846 of the 2,944 routed experts, 4 spare expert blocks, the 8-bit KV cache (528 bytes a
+- **On the GPU, 5.84 GB:** the dense layers at 4 bits (Mamba, attention, the shared expert and the head; the router
+  stays BF16 as stored), 853 of the 2,944 routed experts, 4 spare expert blocks, the 8-bit KV cache (528 bytes a
   position and layer) and the prompt path's workspace. About 0.5 GB of the 8 GB belongs to the desktop, since the
   GPU drives the screen.
-- **In pinned system memory, 12.48 GB:** the other experts, the BF16 embedding table (one row per token is read over
+- **In pinned system memory, 12.44 GB:** the other experts, the BF16 embedding table (one row per token is read over
   PCIe) and the 6 conversation snapshots.
 
 Every expert has one copy, except the one being swapped. A longer context or a larger prompt chunk takes GPU
 memory from the experts, at about 0.03 % of writing speed per expert.
 
 Between prompts the prompt path's workspace is idle, apart from the verify steps' state copy and a few small
-buffers. That idle part (578 MB, `PrefillRunner::idle_ranges`) holds 103 more experts, the **lent tier**. A lent
+buffers. That idle part (545 MB, `PrefillRunner::idle_ranges`) holds 97 more experts, the **lent tier**. A lent
 expert is a copy: its home stays in pinned memory, and the cores' tables keep it. So when the next prompt needs the
 workspace, the lent experts are simply dropped from the GPU's tables, with nothing copied back. During writing the
 free lent blocks fill with the best-scoring experts the GPU does not hold.
@@ -95,7 +95,7 @@ The same source built for the RTX Spark N1X (`machine.h`) holds every expert on 
 streaming. Bytes decide the speed there too (272 GB/s), so a verify step is worth more: it reads each weight once for
 all its rows.
 
-- **Verify steps take up to 64 rows.** Up to 8 rows (`rows.cu`) every number is the plain step's, bit for bit. Above
+- **Verify steps take up to 128 rows.** Up to 8 rows (`rows.cu`) every number is the plain step's, bit for bit. Above
   (`verify.cu`), the dense and expert products run on the tensor cores, with x split into two FP16 halves (error 2.9e-7,
   FP32 1.1e-7).
 - **The Mamba states are not copied.** A step leaves them as they were and keeps its rows' inputs. Up to 8 rows these lie
@@ -103,8 +103,9 @@ all its rows.
   the states. A wider step keeps them in buffers of its own: `commit()` takes them in before anything but another wide step,
   `settle()` the log's before a wide step.
 - **Costs** (2026-12-25, rewrite text, 1.4K context, a plain step 7.45 ms): 2 / 4 / 8 / 16 / 32 / 64 rows 9.5 / 13.6 / 21.1 / 30.8 /
-  45.3 / 65.0 ms. `kStepCost` holds them in plain steps; measure again with `nh-run --ids <file> --rows-bench 12`
-  when the plain step changes.
+  45.3 / 65.0 ms, on 2026-12-26 64 / 96 / 128 rows 60.8 / 74.2 / 84.4
+  (a plain step 7.41). `kStepCost` holds them in plain steps; measure again with `nh-run --ids <file> --rows-bench 12` when the
+  plain step changes.
 - **`CopyDrafter`** takes the earlier place with the longest common context, prefers the one just behind the last copy,
   and learns per request how far copies last. `--copy-wide N` caps the rows of a round (0: 8).
 - On the server (`tools/cbench.py`, one session, before / after, tok/s): rewrite 170 / 746, edit 203 / 857, a rewrite in
@@ -157,7 +158,8 @@ The gain shrinks with the rows, because then the experts' bytes decide, and befo
   different ones for every expert, and the L1 never had them.
 - **The up products of a layer's experts are dealt out** to 96 blocks one group of 8 weight rows at a time, whatever the
   number of experts. More blocks leave less L1 for the inputs.
-- **The sampler takes all rows in one call** (`sample_rows`: 64 instead of 154 us for 8 rows, 0.5 instead of 1.2 ms for 64).
+- **The sampler takes all rows in one call** (`sample_rows`: 64 instead of 154 us for 8 rows, 0.5 instead of 1.2 ms for 64; more
+  than 64 in two calls).
 - Between a plain step and one of several rows nothing has to be brought up to date any more (it was 0.35 to 0.39 ms).
 
 A kernel here must read what the kernel in front writes without `__restrict__` and `__ldg`: the compiler moves such loads
@@ -288,13 +290,13 @@ write 7 drafts in one pass. A verify step checks them, so a round of up to 8 row
   rows. Where the passes do not earn their time (prose) the model rests, longer each time.
 - **Its keys and values** cover the last 4,096 positions, in rings of 8,192, so going back to a snapshot keeps them. A
   conversation that comes back from system RAM starts without them, and they fill as it goes on.
-- **Memory:** 300 MB on the GPU, 54 MB more for each further slot, and 134 MB of pinned RAM (the selector's two tables,
+- **Memory:** 304 MB on the GPU, 58 MB more for each further slot, and 134 MB of pinned RAM (the selector's two tables,
   of which a pass reads 60 KB).
 - **On the server** (N1X, `tools/cbench.py`, A B B A, 2026-12-25, without / with, tok/s): new code 127 / 145, think then
   code 137 / 174, prose 125 / 124, rewrite 853 / 864, edit 920 / 912. Prompts read 1-3 % slower.
-- **The laptop** keeps 791 experts on the GPU instead of 846 with it. Not measured there; this build in the laptop's form on
-  the N1X with 8 GB: new code 40 / 47 tok/s, Python 31 / 43, prose 35 / 34. Its `DraftShare::kPass` is a guess.
-- **With `--slots` above 1** every slot has its own keys, values and waiting hidden states (46 of the 54 MB). A batched
+- **The laptop** keeps 798 experts on the GPU instead of 853 with it. There it helps thinking (107 / 119 tok/s) and costs
+  rewrites and edits up to 11 % (README, "New in 0.4.14"); a pass takes 0.25 of a plain step (`DraftShare::kPass`).
+- **With `--slots` above 1** every slot has its own keys, values and waiting hidden states (50 of the 58 MB). A batched
   step writes its rows' hidden states to their slots, at no cost we could measure. So the model drafts for a slot to
   the bit what it drafts for the same text written alone (`nh_slots_tests`), and a request that is alone writes as fast
   as with `--slots 1`, in any slot, also right after others ended.
@@ -333,7 +335,8 @@ write 7 drafts in one pass. A verify step checks them, so a round of up to 8 row
 - **For chunks of up to 4,096 rows** the cores compute the cold experts expected to get the fewest rows, from int8
   rows the GPU writes to mapped memory. The split per layer balances the cores' measured time per row against the
   stream time of the rest.
-- **The products** are FP8 on the tensor cores: X as e4m3 with a power-of-two scale per row and 128 inputs, each
+- **The products** are exact by default (the f16 form, FP16 sums; LEVERS.md, "The laptop's levers, finished"). With
+  `NIBBLER_PROMPT_F8=1` they are FP8 on the tensor cores: X as e4m3 with a power-of-two scale per row and 128 inputs, each
   weight e2m1 × scale rounded to e4m3, FP16 sums per 128 inputs. They reach 80-97 TFLOPS of the GPU's 143 peak.
 - **The Mamba scan** runs as 32-row chunks of tensor-core products.
 - **Attention** computes Q·K in int8 on the 8-bit cache codes (4x the FP32-sum rate) and P·V with FP16 sums.
@@ -377,6 +380,7 @@ layers now run close to that limit.
   - `lab/hw/*` for the machine (memory, PCIe, the cores' int8, the GPU's clocks);
   - `tools/cbench.py` for the server.
 - **Switches for A B runs** (server environment): `NIBBLER_NO_SPEC` (no drafts of any kind), `NIBBLER_NO_ADAPT`, `NIBBLER_NO_KV8`,
-  `NIBBLER_NO_PROMPT_F8`, `NIBBLER_NO_PROMPT_PV16`, `NIBBLER_NO_PROMPT_K8`, `NIBBLER_NO_CPU_PROMPT`,
+  `NIBBLER_NO_PROMPT_F8` (N1X) / `NIBBLER_PROMPT_F8` (laptop: the faster FP8 read it had before 2026-12-26),
+  `NIBBLER_NO_PROMPT_F16_SUMS`, `NIBBLER_NO_HALF_OUT`, `NIBBLER_PROMPT_MIN=<n>` (shorter prompts token by token), `NIBBLER_NO_PROMPT_PV16`, `NIBBLER_NO_PROMPT_K8`, `NIBBLER_NO_CPU_PROMPT`,
   `NIBBLER_STREAM_FRAC=<f>`, `NIBBLER_PREFILL_PROF=1`, `NIBBLER_CORES_REPORT=1`, `NIBBLER_SAVE_ROUTING=<file>`,
   `NIBBLER_ROUTE_TRACE=<file>`, `NIBBLER_STEP_REPORT=1`.

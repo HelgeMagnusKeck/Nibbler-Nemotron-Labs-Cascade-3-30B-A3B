@@ -228,8 +228,8 @@ private:
         std::vector<int32_t> round;     // the tokens of the last round, not yet sent
         std::vector<TokenInfo> infos;
         int logits_row = -1;            // of the last batched step, where its last token was chosen; -1: a step alone
-        int32_t draft[nh::kVerifyRows] = {};
-        float right[nh::kVerifyRows] = {};
+        int32_t draft[nh::kCopyRows] = {};
+        float right[nh::kCopyRows] = {};
     };
 
     NhEngine() = default;

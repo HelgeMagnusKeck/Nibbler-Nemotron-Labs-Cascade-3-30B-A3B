@@ -42,8 +42,8 @@ Three kinds of names are not in `--help`:
 - **Options of the other Nibbler servers** that have nothing to act on here (`--kv-gib`, `--kv-disk-dir`, ..., the lists
   after the table) are taken with a note on stderr, so one start script fits every server.
 - **Options of the other machine:** `--adapt-spares` / `--no-adapt` and `--lend` / `--no-lend` act on the experts that
-  do not fit the GPU. On the N1X all fit: taken with a note, not listed. `--copy-wide` and `--slots` the other way
-  round: only the N1X has steps above 8 tokens and steps of several requests. An entry says so itself (`Option::idle`, the reason in the note).
+  do not fit the GPU. On the N1X all fit: taken with a note, not listed. `--slots` the other way
+  round: only the N1X has steps of several requests. An entry says so itself (`Option::idle`, the reason in the note).
 - Anything else stops the start with exit code 2 and a sentence that names the option.
 
 `--help` of the N1X build is the reference for what each one does; the fork's README has the table with both machines'

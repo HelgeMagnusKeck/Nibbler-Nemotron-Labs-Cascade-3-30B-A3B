@@ -26,7 +26,7 @@ public:
 #endif
 
     // A verify step of r rows (up to 8) in plain steps.
-    static constexpr float cost(int r) { return kRowSteps ? kStepCost.c[r] : DraftPolicy::kCost[r]; }
+    static constexpr float cost(int r) { return kStepCost.c[r]; }
 
     // Before a round: run the drafter? copy_rate: the tokens per plain step the text's own drafts promise (0: none).
     bool ask(float copy_rate) {
@@ -130,6 +130,7 @@ public:
     // How many drafts to check next, written to d (at most room); 0: a plain step.
     Result<int> draft(std::span<const int32_t> h, std::span<const int32_t> expected, int room, int32_t* d) {
         pass_ = false;
+        room = std::min(room, m_.most_rows() - 1);
         if (room <= 0) return 0;
         const int copy = copies_ ? text_.draft(h, expected, room, d) : 0;
         pass_ = on_ && share_.ask(copy > 0 ? text_.rate() : 0.0f);

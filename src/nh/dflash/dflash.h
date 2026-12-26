@@ -4,11 +4,11 @@
 // in one pass, each with a confidence (docs/spec/08-dflash2.md in the Qwen engine; tools/ref/dflash2_eval.py is the
 // same forward in numpy). The target verifies them (Model::verify), so a draft never changes what is written.
 //
-// Taps: the decode and verify graphs copy x after the 6 layers into 128 cells by position; the next pass turns the
+// Taps: the decode and verify graphs copy x after the 6 layers into kDTapCells cells by position; the next pass turns the
 // rows that are new since the last one into keys and values. A prompt's last 4,096 rows are taken in as the prompt
 // path runs. The rings hold 8,192 positions, so going back (a restored snapshot) keeps what lies before.
 //
-// Several sequences (--slots): each has rings and cells of its own, 46 MB; the weights and work buffers are shared.
+// Several sequences (--slots): each has rings and cells of its own, 50 MB; the weights and work buffers are shared.
 // use(slot) says which one everything below is about.
 #pragma once
 

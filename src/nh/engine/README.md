@@ -105,9 +105,9 @@ first schema of a process costs about 70 ms (the vocabulary's indexes and the co
 CUDA context and allocates nothing. The keys are those of the other Nibbler servers, so the app reads them as they are.
 
 What a process takes beyond its own allocations (CUDA's context, the kernels, the graphs) cannot be computed, so it is
-measured (`kContextBytes` 188 MiB, `kBatchGraphs` 14 MiB with more than one slot, `kDraftGraphs` 7 MiB if the draft model is
+measured (`kContextBytes` 193 MiB, `kBatchGraphs` 14 MiB with more than one slot, `kDraftGraphs` 7 MiB if the draft model is
 loaded too, `kContextPinned` 74 MiB; the table's rows are from before `rows.cu` and `sample_rows`, with 161, 20 and 70, but for
-the three that say so). The table
+those that say so). The table
 compares the plan with Windows' counters of the loaded server (N1X, 2026-12-25), at the end of the load and after a long read, verify steps and all snapshots:
 
 | Options (GiB) | GPU: plan | GPU: real | Pinned: plan | Pinned: real, all snapshots taken |
@@ -121,6 +121,10 @@ compares the plan with Windows' counters of the loaded server (N1X, 2026-12-25),
 | since steps of 2 to 8 rows are a chain: `--ctx 65536` | 17.904 | 17.904 | 1.0255 | not compared |
 | the same: `--ctx 65536 --slots 4` | 18.689 | 18.688 | 1.3185 | not compared |
 | the same: `--ctx 262144 --slots 8 --snapshots 6 --drafter-dir ...` | 25.149 | 25.149 | 1.1505 | not compared |
+| since steps of up to 128 rows (2026-12-26): `--ctx 65536` | 18.139 | 18.139 | 1.0255 | not compared |
+| the same: `--ctx 262144` | 18.882 | 18.883 | 1.0255 | not compared |
+| the same: `--ctx 65536 --slots 4` | 18.924 | 18.920 | 1.3185 | not compared |
+| the same: `--ctx 262144 --slots 8 --snapshots 6 --drafter-dir ...` | 25.414 | 25.412 | 1.1505 | not compared |
 | `--ctx 65536 --prompt-chunk 8192 --snapshots 2` | 17.311 | 17.310-17.311 | 0.8255 | 0.8262 |
 | `--ctx 262144 --no-kv8 --host-cache-gib 2` | 18.821 | 18.824-18.825 | 3.0037 | 3.0059 |
 

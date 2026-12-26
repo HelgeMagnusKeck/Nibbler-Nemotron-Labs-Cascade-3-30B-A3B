@@ -36,8 +36,9 @@ if [ ! -x "$b/bin/nibbler" ]; then
     echo "The release build made no $b/bin/nibbler." >&2
     exit 1
 fi
-# The Cascade-3 engine made it in (src/nh/engine): its error text says so. Without it only --fake would run.
-if ! grep -q -a -F 'loading Cascade-3' "$b/bin/nibbler"; then
+# The Cascade-3 engine made it in (src/nh/engine): one of its error texts says so, a long one (GCC stores
+# a short one in pieces). Without it only --fake would run.
+if ! grep -q -a -F 'is not the drafter this server knows' "$b/bin/nibbler"; then
     echo 'The release build has no Cascade-3 engine (src/nh/engine): is it in the build?' >&2
     exit 1
 fi

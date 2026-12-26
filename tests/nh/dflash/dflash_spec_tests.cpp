@@ -49,7 +49,7 @@ Run decode(nh::Model& m, std::vector<int32_t> text, int count, How how, const Ru
     std::vector<int32_t> got;
     const auto t0 = std::chrono::steady_clock::now();
     while (static_cast<int>(r.out.size()) < count) {
-        int32_t d[nh::kVerifyRows];
+        int32_t d[nh::kCopyRows];
         const int left = count - static_cast<int>(r.out.size()) - 1;
         int k = 0;
         bool pass = false;
@@ -58,7 +58,7 @@ Run decode(nh::Model& m, std::vector<int32_t> text, int count, How how, const Ru
             k = static_cast<int>(was.size());
             std::copy(was.begin(), was.end(), d);
         } else if (how == How::policy && left > 0) {
-            auto n = drafter.draft(text, {}, std::min(left, nh::kVerifyRows - 1), d);
+            auto n = drafter.draft(text, {}, std::min(left, nh::kCopyRows - 1), d);
             if (!n) stop("draft", n.error().message);
             k = *n;
             pass = drafter.from_model();
@@ -138,8 +138,8 @@ int main() {
     {
         const Run plain = decode(m, start(rewrite), kTokens, How::plain);
         const Run some = decode(m, start(rewrite), kTokens, How::policy), all = decode(m, start(rewrite), kTokens, How::all);
-        // The RTX 4070's verify steps add up a row's experts in another order than its plain ones, and the rounding goes on in
-        // the state, so a reply may part there: how far apart plain decode has the two tokens where it does, and the same
+        // The RTX 4070's 8-row steps and those with experts on the cores may round differently from its plain ones, and that goes on
+        // in the state, so a reply may part there: how far apart plain decode has the two tokens where it does, and the same
         // drafts without the drafter.
         auto as_plain = [&](const Run& r) {
             if (r.out == plain.out) return true;
@@ -218,6 +218,34 @@ int main() {
         text.push_back(*t);
         const Run two = decode(m, text, kShort, How::all);
         check(std::abs(one.kept - two.kept) <= 5, std::format("a prompt read in two calls: {} drafts kept, from one call {}", two.kept, one.kept));
+    }
+
+    // The widest step while hidden states wait for the draft model, as many as may (DFlash::keep_up): none of them may be
+    // lost, so the next pass has to see what it sees after steps of 8 rows on the same text.
+    if (const int most = m.most_rows(); most > 64) {
+        const Run text = decode(m, start(rewrite), kTokens, How::plain);
+        nh::df::Out seen[2];
+        for (int way = 0; way < 2; ++way) {
+            start(rewrite);
+            std::vector<int32_t> got;
+            bool ok = true;
+            for (size_t at = 0; at < 64 + static_cast<size_t>(most);) {
+                const int rows = way && at >= 64 ? most : 8;
+                got.clear();
+                ok &= m.verify(std::span(text.out).subspan(at, static_cast<size_t>(rows) - 1), got).has_value() && static_cast<int>(got.size()) == rows;
+                at += static_cast<size_t>(rows);
+                if (!ok) break;
+            }
+            if (!ok) stop("wide step", "a draft of plain decode's was not kept");
+            auto b = m.draft();
+            if (!b) stop("draft", b.error().message);
+            seen[way] = **b;
+        }
+        int same = 0;
+        float apart = 0.0f;
+        for (int i = 0; i < nh::df::kDDrafts; ++i) same += seen[0].token[i] == seen[1].token[i], apart = std::max(apart, std::abs(seen[0].p[i] - seen[1].p[i]));
+        check(same == nh::df::kDDrafts && apart < 0.005f, std::format("a pass after 64 waiting rows and a step of {}: {} of {} drafts as after steps of 8, "
+                                                                     "their chances at most {:.4f} apart (0.005)", most, same, nh::df::kDDrafts, apart));
     }
 
     // A sampler: a draft stays only where the sampler drew it. The N1X's verify steps draw once per kept row, so a seed

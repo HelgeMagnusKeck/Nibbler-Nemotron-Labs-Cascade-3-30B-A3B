@@ -1,5 +1,5 @@
 // attn_dec_tests - decode attention (src/nh/kernels.h attn_step: KV append plus attention of 1..8 rows over the FP16
-// or the kv8 cache; src/nh/verify.h attn_rows for the wide verify steps' 9..64) against a CPU reference in double: rows
+// or the kv8 cache; src/nh/verify.h attn_rows for the wide verify steps' 9..128) against a CPU reference in double: rows
 // on and beside the 16-key steps and 256-key ranges, short and long contexts, flat (q ~ N(0,1)) and peaked
 // (q ~ N(0,36)) softmax. Unwritten cache rows hold NaN, so a read past a row's own position shows. kv8: the cache comes from a CPU quantiser of the same form (src/nh/kv8.cuh), the
 // reference uses its decoded values, and the codes and scales the append writes must equal the CPU's bit for bit.
@@ -132,7 +132,7 @@ int main() {
                           {255, 1, 1}, {256, 1, 1}, {257, 3, 6}, {1000, 8, 1}, {1000, 8, 6}, {4095, 1, 1},
                           {4100, 5, 6}, {0, 8, 1}, {9, 7, 6}, {65000, 8, 1}, {69992, 8, 6},
                           {0, 64, 1}, {1, 9, 6}, {63, 16, 1}, {250, 17, 6}, {1000, 64, 6}, {4090, 33, 1}, {12000, 24, 6},
-                          {69991, 9, 1}};
+                          {69991, 9, 1}, {0, 128, 6}, {63, 97, 1}, {5000, 128, 1}};
     int failed = 0;
     for (const bool kv8 : {false, true})
     for (const Case& c : cases) {

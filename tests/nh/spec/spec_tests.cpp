@@ -1,6 +1,6 @@
-// spec_tests.cpp - speculation must not change greedy output: Model::verify with prompt-lookup drafts (Drafter, and
-// ngram_draft with DraftPolicy), and with drafts that are wrong at a chosen place (lengths 1..7, every kept count; on
-// the N1X also 9 .. 63), against plain decode steps on a rewrite prompt (tests/nh/spec/rewrite.ids: a header to repeat
+// spec_tests.cpp - speculation must not change greedy output: Model::verify with prompt-lookup drafts (Drafter), and
+// with drafts that are wrong at a chosen place (lengths 1..7, every kept count,
+// and 9 up to the most a step takes), against plain decode steps on a rewrite prompt (tests/nh/spec/rewrite.ids: a header to repeat
 // with two names changed). Needs the checkpoint (src/model/devdirs.h); about 40 s.
 #include <algorithm>
 #include <cstdio>
@@ -49,7 +49,7 @@ int main() {
     if (prompt.empty()) { std::printf("FAIL  cannot read %s\n", ids_path.c_str()); return 1; }
     nh::ModelOptions opt;
     opt.dir = model::dev_model_dir();
-    opt.max_ctx = 8192;
+    opt.max_ctx = 16384;   // the laptop's wide steps need the memory of a prompt chunk this long
     // A fixed hot set: where an expert runs changes its arithmetic (the GPU's FP8 / fp16 against the cores' int8), and
     // the adaptive set trades at other positions under speculation (per verify step, not per token) and carries its
     // trades into the next prefill. With it on, both runs agreed only while no near-tie met a moved expert: with the
@@ -63,6 +63,7 @@ int main() {
     if (!m) { std::printf("FAIL  load: %s\n", m.error().message.c_str()); return 1; }
     nh::Model& model = **m;
     constexpr int kTokens = 300;
+    const int wide_tokens = model.most_rows() > 64 ? 1000 : kTokens;   // for the wide steps
 
     // plain greedy decode
     std::vector<int32_t> ref;
@@ -70,45 +71,11 @@ int main() {
         auto t = model.prefill(prompt);
         if (!t) { std::printf("FAIL  prefill: %s\n", t.error().message.c_str()); return 1; }
         ref.push_back(*t);
-        while (static_cast<int>(ref.size()) < kTokens) {
+        while (static_cast<int>(ref.size()) < wide_tokens) {
             auto s = model.step();
             if (!s) { std::printf("FAIL  step: %s\n", s.error().message.c_str()); return 1; }
             ref.push_back(*s);
         }
-    }
-
-    // prompt lookup with the policy
-    {
-        if (auto e = model.reset(); !e) { std::printf("FAIL  reset\n"); return 1; }
-        std::vector<int32_t> out, hist(prompt), got;
-        auto t = model.prefill(prompt);
-        out.push_back(*t);
-        hist.push_back(*t);
-        nh::DraftPolicy policy;
-        int verifies = 0, kept = 0;
-        bool ok = true;
-        while (ok && static_cast<int>(out.size()) < kTokens) {
-            int32_t d[nh::kMaxRows];
-            const int room = std::min(nh::kMaxRows - 1, kTokens - static_cast<int>(out.size()));
-            const nh::Draft dr = nh::ngram_draft(hist, room, 3, 2, d);
-            const int k = dr.n > 0 ? policy.choose(dr, room) : 0;
-            if (k == 0) {
-                auto s = model.step();
-                ok = static_cast<bool>(s);
-                if (ok) out.push_back(*s), hist.push_back(*s);
-                continue;
-            }
-            got.clear();
-            ok = static_cast<bool>(model.verify(std::span<const int32_t>(d, static_cast<size_t>(k)), got));
-            policy.update(k, static_cast<int>(got.size()) - 1);
-            ++verifies, kept += static_cast<int>(got.size()) - 1;
-            for (int32_t x : got) out.push_back(x), hist.push_back(x);
-        }
-        out.resize(kTokens);
-        const int fd = first_difference(ref, out);
-        check(ok && fd < 0, std::format("prompt lookup: {} tokens equal to plain decode ({} verify steps kept {} drafts){}",
-                                        kTokens, verifies, kept, fd < 0 ? "" : std::format(", first difference at {}", fd)));
-        check(verifies > 20 && kept > verifies, "prompt lookup: the rewrite is mostly drafted");
     }
 
     // the engine's own choice of drafts
@@ -122,8 +89,8 @@ int main() {
         int verifies = 0, kept = 0, widest = 0;
         bool ok = true;
         while (ok && static_cast<int>(out.size()) < kTokens) {
-            int32_t d[nh::kVerifyRows];
-            const int k = drafter.draft(hist, {}, kTokens - static_cast<int>(out.size()), d);
+            int32_t d[nh::kCopyRows];
+            const int k = drafter.draft(hist, {}, std::min(kTokens - static_cast<int>(out.size()), model.most_rows() - 1), d);
             if (k == 0) {
                 auto s = model.step();
                 ok = static_cast<bool>(s);
@@ -137,7 +104,7 @@ int main() {
             for (int32_t x : got) out.push_back(x), hist.push_back(x);
         }
         out.resize(kTokens);
-        const int fd = first_difference(ref, out);
+        const int fd = first_difference(std::vector<int32_t>(ref.begin(), ref.begin() + kTokens), out);
         check(ok && fd < 0, std::format("the engine's drafter: {} tokens equal to plain decode ({} verify steps of up to {} rows kept "
                                         "{} drafts){}", kTokens, verifies, widest, kept,
                                         fd < 0 ? "" : std::format(", first difference at {}", fd)));
@@ -173,25 +140,25 @@ int main() {
             if (ok) out.push_back(*s);
         }
         out.resize(kTokens);
-        const int fd = first_difference(ref, out);
+        const int fd = first_difference(std::vector<int32_t>(ref.begin(), ref.begin() + kTokens), out);
         check(ok && fd < 0, std::format("wrong drafts (lengths 1..7, every kept count, {} verify steps): tokens equal to "
                                         "plain decode{}", verifies, fd < 0 ? "" : std::format(", first difference at {}", fd)));
         check(counts_ok, "wrong drafts: each verify kept exactly the drafts before the wrong one");
     }
-    // the same in steps of 9 to 64 rows, wrong at the first, a middle, the last and no place, with plain steps between
-    if (nh::kVerifyRows > nh::kMaxRows) {
+    // the same in steps of 9 rows to the most, wrong at the first, a middle, the last and no place, with plain steps between
+    if (const int most = model.most_rows(); most > nh::kMaxRows) {
         if (auto e = model.reset(); !e) { std::printf("FAIL  reset\n"); return 1; }
         std::vector<int32_t> out, got;
         auto t = model.prefill(prompt);
         out.push_back(*t);
-        const int lengths[] = {63, 15, 31, 8, 23, 47, 12, 63};
+        const int lengths[] = {most - 1, 15, 31, 8, 63, 47, most / 2, 12};
         int combo = 0, verifies = 0;
         bool ok = true, counts_ok = true;
-        while (ok && static_cast<int>(out.size()) < kTokens) {
+        while (ok && static_cast<int>(out.size()) < wide_tokens) {
             const int at = static_cast<int>(out.size());
             const int k = lengths[combo % 8], places[] = {k / 3, 0, k, k - 1, k / 2}, w = places[combo % 5];
             ++combo;
-            if (at + k + 1 > kTokens) break;
+            if (at + k + 1 > wide_tokens) break;
             std::vector<int32_t> d(ref.begin() + at, ref.begin() + at + k);
             if (w < k) d[static_cast<size_t>(w)] = (d[static_cast<size_t>(w)] + 7919) % 131072;
             got.clear();
@@ -205,15 +172,15 @@ int main() {
                 if (ok) out.push_back(*s);
             }
         }
-        while (ok && static_cast<int>(out.size()) < kTokens) {
+        while (ok && static_cast<int>(out.size()) < wide_tokens) {
             auto s = model.step();
             ok = static_cast<bool>(s);
             if (ok) out.push_back(*s);
         }
-        out.resize(kTokens);
+        out.resize(wide_tokens);
         const int fd = first_difference(ref, out);
-        check(ok && fd < 0, std::format("wrong drafts in wide steps (9 .. 64 rows, {} of them): tokens equal to plain decode{}",
-                                        verifies, fd < 0 ? "" : std::format(", first difference at {}", fd)));
+        check(ok && fd < 0, std::format("wrong drafts in wide steps (9 .. {} rows, {} of them): tokens equal to plain decode{}",
+                                        most, verifies, fd < 0 ? "" : std::format(", first difference at {}", fd)));
         check(counts_ok, "wrong drafts in wide steps: each verify kept exactly the drafts before the wrong one");
     }
     std::printf("%s (%d failed)\n", failed == 0 ? "PASS" : "FAIL", failed);

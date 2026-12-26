@@ -26,7 +26,7 @@ struct Setup {
     int snap_stride = 0;                      // a resume point every this many tokens of a long read; 0: none
     double host_cache_gib = 0;
     bool copy = true;
-    int copy_rows = Model::max_draft_rows();   // the most rows of a verify step (--copy-wide)
+    int copy_rows = kCopyRows;     // the most rows of a verify step (--copy-wide)
     double warm_hold_s = 0;
     std::string no_drafter;                   // why the folder of --drafter-dir is not used; empty: it is, or none given
 };

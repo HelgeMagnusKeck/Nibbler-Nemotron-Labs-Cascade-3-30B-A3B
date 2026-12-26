@@ -275,20 +275,14 @@ int main() {
             const int first = static_cast<int>(g.next() % kE);
             for (int k = 0; k < job->n[r]; ++k) job->ids[r][k] = id[(first + k) % kE], job->w[r][k] = 0.1f + g.unit();
         }
-        // expected: the experts in the order the rows name them first, added row by row
+        // expected: each row's experts added in the order the row names them, as for one row alone
         std::vector<std::vector<float>> want(rows, std::vector<float>(kHidden, 0.0f));
-        std::vector<int> order;
-        for (int r = 0; r < rows; ++r)
-            for (int k = 0; k < job->n[r]; ++k)
-                if (std::find(order.begin(), order.end(), job->ids[r][k]) == order.end()) order.push_back(job->ids[r][k]);
         std::vector<float> y;
-        for (const int e : order)
-            for (int r = 0; r < rows; ++r)
-                for (int k = 0; k < job->n[r]; ++k)
-                    if (job->ids[r][k] == e) {
-                        expert_row(ex->e[job->layer][e], job->xq[r], job->xc[r], job->xs[r], y);
-                        for (int i = 0; i < kHidden; ++i) want[r][i] += job->w[r][k] * y[i];
-                    }
+        for (int r = 0; r < rows; ++r)
+            for (int k = 0; k < job->n[r]; ++k) {
+                expert_row(ex->e[job->layer][job->ids[r][k]], job->xq[r], job->xc[r], job->xs[r], y);
+                for (int i = 0; i < kHidden; ++i) want[r][i] += job->w[r][k] * y[i];
+            }
         std::atomic_thread_fence(std::memory_order_seq_cst);
         job->seq = ++seq;
         const bool ok = wait_for(&done->seq, seq, 10.0);

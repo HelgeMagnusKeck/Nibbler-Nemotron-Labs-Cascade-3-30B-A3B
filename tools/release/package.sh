@@ -8,7 +8,7 @@
 # program or a text file holds a private string. It builds nothing. The Linux twin of package.ps1.
 #   tools/release/package.sh                     the build relbuild (tools/release/build-release.sh), into
 #                                                <build root>/release
-#   tools/release/package.sh --build srve --version 0.4.13 --out ~/release
+#   tools/release/package.sh --build srve --version 0.4.14 --out ~/release
 #   --commit <hash>            for package.json, when the sources are a copy without git
 #   --tokenizer-dir <folder>   the model's folder for the smoke test (the fake engine reads tokenizer.json);
 #                              default: NIBBLER_MODEL_DIR

@@ -7,6 +7,7 @@
 #include "src/sys/linux.h"
 #endif
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,10 +31,10 @@ namespace {
 
 int usage() {
     std::fprintf(stderr,
-                 "nh-run [--dir <checkpoint>] [--stats routing_stats.json] [--ctx N] [--budget-mib N] [--reserve-mib N] [--no-hint] [--no-adapt] [--adapt-spares N] [--adapt-half-life T] [--adapt-margin M] [--f32-sums] [--no-f8] [--no-pv16] [--no-kv8] [--no-k8attn] [--moe4] [--attn4] [--prefill-rows N] [--prefill-min N] [--prefill-slots N] [--prefill-batch-rows N]\n"
+                 "nh-run [--dir <checkpoint>] [--stats routing_stats.json] [--ctx N] [--budget-mib N] [--reserve-mib N] [--no-hint] [--no-adapt] [--adapt-spares N] [--adapt-half-life T] [--adapt-margin M] [--f32-sums] [--f8 | --no-f8] [--no-pv16] [--no-kv8] [--no-k8attn] [--moe4] [--attn4] [--prefill-rows N] [--prefill-min N] [--prefill-slots N] [--prefill-batch-rows N]\n"
                  "       [--prefill-sub-rows N] [--prefill-cpu-rows N] [--stream-frac F]\n"
                  "       (--ids <file of token ids> | --tokens <id,id,...>) [-n <decode tokens>] [--logits <out.bin>]\n"
-                 "       [--bench <ids>,<ids>,... [--save-ids <prefix>]] [--rows-bench <steps> [--rows <n>,<n>,...] [--verify-prof]] (with --spec N: written with drafts)\n"
+                 "       [--bench <ids>,<ids>,... [--save-ids <prefix>]] [--rows-bench <steps> [--rows <n>,<n>,...] [--verify-prof]] [--follow <reply ids> [--at <place>]] [--parts <ids>=<reply>,...] (with --spec N: written with drafts)\n"
                  "       [--drafter-dir <folder> [--ab] [--draft-fixed K] [--drafts-out <file>]] (a draft model for --spec; --ab: --bench writes each reply without, with, with, without it)\n"
                  "       [--save-ids <file>] [--force <ids> --force-out <logits.bin>] [--repeat N] [--profile <tokens>] [--trace <pos,pos,...> --trace-out <file>] [--taps-out <file> [--taps-gen N] [--tap-layers a,b,...]]\n");
     return 2;
@@ -73,8 +74,8 @@ Result<void> write_tokens(nh::Model& model, const std::vector<int32_t>& ids, int
     w.out.assign(1, first);
     nh::RoundDrafter drafter(model, true, use_model);
     while (static_cast<int>(w.out.size()) < n) {
-        int32_t d[nh::kVerifyRows];
-        const int k = std::min({spec, nh::kVerifyRows - 1, n - static_cast<int>(w.out.size())});
+        int32_t d[nh::kCopyRows];
+        const int k = std::min({spec, nh::kCopyRows - 1, n - static_cast<int>(w.out.size())});
         int nd = 0;
         bool pass = false;
         const double t0 = now_s();
@@ -153,8 +154,8 @@ int bench(nh::Model& model, const std::string& files, int n, int repeat, int spe
                 std::printf(" | draft model %4d x %5.2f ms, drafted %4d kept %4d", w.passes, w.pass_s * 1e3 / w.passes, w.from_model, w.kept_model);
             std::printf("\n");
             std::fflush(stdout);
-            if (save && r == 0 && leg < 2)
-                if (FILE* o = std::fopen((std::string(save) + name + (ab ? leg ? ".b.out" : ".a.out" : ".out")).c_str(), "w")) {
+            if (save && leg < 2)
+                if (FILE* o = std::fopen((std::string(save) + (r ? "r" + std::to_string(r) + "." : "") + name + (ab ? leg ? ".b.out" : ".a.out" : ".out")).c_str(), "w")) {
                     for (int32_t t : w.out) std::fprintf(o, "%d\n", t);
                     std::fclose(o);
                 }
@@ -166,7 +167,7 @@ int bench(nh::Model& model, const std::string& files, int n, int repeat, int spe
 // (the drafts are what plain steps wrote before).
 int rows_bench(nh::Model& model, const std::vector<int32_t>& ids, int reps, bool prof, const std::string& only) {
     const auto bad = [](const Error& e) { std::fprintf(stderr, "rows bench: %s\n", e.message.c_str()); return 1; };
-    const int cap = nh::kVerifyRows;
+    const int cap = model.most_rows();
     std::vector<int32_t> ref;
     auto fresh = [&]() -> Result<int> {
         if (auto e = model.reset(); !e) return std::unexpected(e.error());
@@ -186,7 +187,7 @@ int rows_bench(nh::Model& model, const std::vector<int32_t>& ids, int reps, bool
     std::printf("plain step %.3f ms\n", plain * 1e3);
     if (prof) model.profile_verify(true);
     std::vector<int32_t> got;
-    for (int rows = 2; rows <= cap; rows += rows < 8 ? 1 : rows < 32 ? 8 : 32) {
+    for (int rows = 2; rows <= cap; rows += rows < 8 ? 1 : rows < 32 ? 8 : rows < 64 ? 16 : rows < 128 ? 32 : 64) {
         if (!only.empty() && ("," + only + ",").find("," + std::to_string(rows) + ",") == std::string::npos) continue;
         double ms[2] = {};
         for (int wrong = 0; wrong < 2; ++wrong) {
@@ -221,6 +222,166 @@ int rows_bench(nh::Model& model, const std::vector<int32_t>& ids, int reps, bool
     return 0;
 }
 
+// --follow <reply ids>: the model led along a reply it wrote before, in plain steps, plain steps again, and steps of 8
+// and of the most rows with a wrong draft in each and a plain step behind it. Compared at every step's end: by how much
+// the reply's token leads the best other one (nats), against the first plain pass. The second one shows what the
+// adaptive experts alone change; a wrong state or a wrong expert would stand out from it.
+int follow(nh::Model& model, const std::vector<int32_t>& ids, const std::vector<int32_t>& ref, int repeat) {
+    const auto bad = [](const Error& e) { std::fprintf(stderr, "follow: %s\n", e.message.c_str()); return 1; };
+    const int n = static_cast<int>(ref.size());
+    std::vector<float> first(n, 0.0f), lg;
+    uint32_t seed = 1;
+    const auto roll = [&](int m) { seed = seed * 1664525u + 1013904223u; return static_cast<int>((seed >> 8) % static_cast<uint32_t>(m)); };
+    for (int pass = 0; pass < 2 + 2 * repeat; ++pass) {
+        const int rows = pass < 2 ? 1 : pass % 2 == 0 ? nh::kMaxRows : model.most_rows();
+        if (auto e = model.reset(); !e) return bad(e.error());
+        auto f = model.prefill(ids);
+        if (!f) return bad(f.error());
+        if (auto e = model.set_next(ref[0]); !e) return bad(e.error());
+        std::vector<float> off[2];   // after plain steps, after verify steps
+        int flips[2] = {};
+        std::string where;
+        std::vector<int32_t> got;
+        bool plain = false;
+        for (int at = 0; at + 1 < n; plain = !plain) {   // ref[at] is the token returned last
+            const int k = std::min(rows, n - at) - 1;
+            const bool one = rows == 1 || k < 1 || plain;
+            got.clear();
+            if (one) {
+                auto s = model.step();
+                if (!s) return bad(s.error());
+                got.push_back(*s);
+            } else {
+                std::vector<int32_t> d(ref.begin() + at + 1, ref.begin() + at + 1 + k);
+                const int w = roll(std::min(k, 48));
+                d[w] = (d[w] + 7919) % nh::kVocab;
+                if (auto e = model.verify(d, got); !e) return bad(e.error());
+            }
+            at += static_cast<int>(got.size());
+            if (auto e = model.logits(lg); !e) return bad(e.error());
+            const int32_t r = ref[at];
+            const float mine = lg[r];
+            lg[r] = -1e30f;
+            const float lead = mine - *std::max_element(lg.begin(), lg.end());
+            if (pass == 0) first[at] = lead;
+            off[!one].push_back(std::fabs(lead - first[at]));
+            flips[!one] += lead < 0;
+            if (off[!one].back() > 3.0f)
+                where += " " + std::to_string(at) + (one ? "p" : "v") + "(" + std::to_string(first[at]).substr(0, 4) + " to " + std::to_string(lead).substr(0, 4) + ")";
+            if (got.back() != r)
+                if (auto e = model.set_next(r); !e) return bad(e.error());
+        }
+        for (int v = 0; v < 2; ++v) {
+            auto& o = off[v];
+            if (o.empty()) continue;
+            std::sort(o.begin(), o.end());
+            double sum = 0;
+            for (float x : o) sum += x;
+            std::printf("follow %4d rows, after %s steps: %5zu places, lead off by %.3f on average, median %.3f, 99 %% %.2f, most %.2f; another token at %d\n",
+                        rows, v ? "verify" : "plain ", o.size(), sum / o.size(), o[o.size() / 2], o[o.size() * 99 / 100], o.back(), flips[v]);
+        }
+        if (!where.empty()) std::printf("   off by over 3:%s\n", where.c_str());
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
+// --parts <prompt>:<reply>,...: which part of the FP8 prompt read moves the model. Each prompt is read exactly and then with
+// each set of exact parts; after it 160 plain steps are led along the reply. Printed: how far the leads of the reply's
+// tokens are from those after the exact read (nats, average and the 90 % place), and the read's time.
+int parts(nh::Model& model, const std::string& list, int repeat) {
+    const auto bad = [](const Error& e) { std::fprintf(stderr, "parts: %s\n", e.message.c_str()); return 1; };
+    constexpr int kSets[] = {15, 15, 0, 1, 2, 4, 8, 3, 5, 9, 7, 11, 13, 14, 12};
+    constexpr int kSetsN = static_cast<int>(std::size(kSets)), kPlaces = 160;
+    std::vector<float> all[kSetsN];
+    double secs[kSetsN] = {};
+    std::vector<float> lg;
+    for (size_t a = 0; a < list.size();) {
+        const size_t b = std::min(list.find(',', a), list.size()), mid = list.find('=', a);
+        std::vector<int32_t> ids, ref;
+        if (mid >= b || !read_ids(list.substr(a, mid - a).c_str(), ids) || !read_ids(list.substr(mid + 1, b - mid - 1).c_str(), ref)) return 2;
+        a = b + 1;
+        const int n = std::min(kPlaces, static_cast<int>(ref.size()));
+        std::vector<float> exact(n);
+        for (int s = 0; s < kSetsN; ++s) {
+            model.prompt_exact_parts(kSets[s]);
+            double best = 1e9;
+            for (int i = 0; i < repeat; ++i) {
+                if (auto e = model.reset(); !e) return bad(e.error());
+                const double t0 = now_s();
+                if (auto f = model.prefill(ids); !f) return bad(f.error());
+                best = std::min(best, now_s() - t0);
+            }
+            secs[s] += best;
+            for (int at = 0; at < n; ++at) {
+                if (auto e = model.logits(lg); !e) return bad(e.error());
+                const float mine = lg[ref[at]];
+                lg[ref[at]] = -1e30f;
+                const float lead = mine - *std::max_element(lg.begin(), lg.end());
+                if (s == 0) exact[at] = lead;
+                else all[s].push_back(std::fabs(lead - exact[at]));
+                if (auto e = model.set_next(ref[at]); !e) return bad(e.error());
+                if (auto t = model.step(); !t) return bad(t.error());
+            }
+        }
+    }
+    for (int s = 1; s < kSetsN; ++s) {
+        auto& o = all[s];
+        std::sort(o.begin(), o.end());
+        double sum = 0;
+        for (float x : o) sum += x;
+        std::printf("exact:%s%s%s%s%s lead off by %.3f on average, 90 %% %.2f; read %.3f s\n", kSets[s] & 1 ? " mamba" : "", kSets[s] & 2 ? " attention" : "",
+                    kSets[s] & 4 ? " shared" : "", kSets[s] & 8 ? " experts" : "", kSets[s] ? "" : " none", sum / o.size(), o[o.size() * 9 / 10], secs[s]);
+    }
+    return 0;
+}
+
+// --follow with --at N: only place N of the reply, `repeat` times each in plain steps, steps of 8 and of the most rows at
+// random lengths: by how much the reply's token leads there. A difference between the averages is a lean of the wide form.
+int lean(nh::Model& model, const std::vector<int32_t>& ids, const std::vector<int32_t>& ref, int place, int repeat, const std::string& only) {
+    const auto bad = [](const Error& e) { std::fprintf(stderr, "lean: %s\n", e.message.c_str()); return 1; };
+    uint32_t seed = 1;
+    const auto roll = [&](int m) { seed = seed * 1664525u + 1013904223u; return static_cast<int>((seed >> 8) % static_cast<uint32_t>(m)); };
+    std::vector<float> lg;
+    std::vector<int32_t> got;
+    for (int rows : {1, nh::kMaxRows, 64, model.most_rows()}) {
+        if (!only.empty() && ("," + only + ",").find("," + std::to_string(rows) + ",") == std::string::npos) continue;
+        std::string all;
+        double sum = 0, sq = 0;
+        for (int i = 0; i < repeat; ++i) {
+            if (auto e = model.reset(); !e) return bad(e.error());
+            if (auto f = model.prefill(ids); !f) return bad(f.error());
+            if (auto e = model.set_next(ref[0]); !e) return bad(e.error());
+            for (int at = 0; at < place;) {
+                const int k = std::min(rows == 1 ? 0 : rows / 2 + roll(rows / 2), static_cast<int>(ref.size()) - at - 1);
+                got.clear();
+                if (k == 0) {
+                    auto s = model.step();
+                    if (!s) return bad(s.error());
+                    got.push_back(*s);
+                } else {
+                    std::vector<int32_t> d(ref.begin() + at + 1, ref.begin() + at + 1 + k);
+                    if (at + k >= place) d[place - at - 1] = (d[place - at - 1] + 7919) % nh::kVocab;   // the step ends there
+                    if (auto e = model.verify(d, got); !e) return bad(e.error());
+                }
+                at += static_cast<int>(got.size());
+                if (got.back() != ref[at] && at < place)
+                    if (auto e = model.set_next(ref[at]); !e) return bad(e.error());
+            }
+            if (auto e = model.logits(lg); !e) return bad(e.error());
+            const float mine = lg[ref[place]];
+            lg[ref[place]] = -1e30f;
+            const double lead = mine - *std::max_element(lg.begin(), lg.end());
+            sum += lead, sq += lead * lead;
+            all += " " + std::to_string(lead).substr(0, 5);
+        }
+        const double mean = sum / repeat;
+        std::printf("lean %4d rows: lead %.2f on average, spread %.2f:%s\n", rows, mean, std::sqrt(std::max(0.0, sq / repeat - mean * mean)), all.c_str());
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -245,6 +406,9 @@ int main(int argc, char** argv) {
     std::vector<int> trace_at;
     int check_snap = -1;
     std::string bench_files;               // --bench
+    std::vector<int32_t> reply;            // --follow
+    int place = 0;                         // --at
+    std::string parts_list;                // --parts
     int rows_reps = 0;                     // --rows-bench
     bool verify_prof = false;              // --verify-prof
     const char* trace_out = nullptr;
@@ -272,6 +436,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(a, "--adapt-margin") && (v = next())) opt.adapt_margin = static_cast<float>(std::atof(v));
         else if (!std::strcmp(a, "--f32-sums")) opt.prompt_f16_sums = false;
         else if (!std::strcmp(a, "--no-f8")) opt.prompt_f8 = false;
+        else if (!std::strcmp(a, "--f8")) opt.prompt_f8 = true;
         else if (!std::strcmp(a, "--moe4")) opt.prompt_moe4 = true;
         else if (!std::strcmp(a, "--attn4")) opt.prompt_attn4 = true;
         else if (!std::strcmp(a, "--no-pv16")) opt.prompt_pv16 = false;
@@ -304,8 +469,12 @@ int main(int argc, char** argv) {
             while (in >> x) ids.push_back(static_cast<int32_t>(x));
         } else if (!std::strcmp(a, "-n") && (v = next())) n = std::atoi(v);
         else if (!std::strcmp(a, "--bench") && (v = next())) bench_files = v;
+        else if (!std::strcmp(a, "--parts") && (v = next())) parts_list = v;
+        else if (!std::strcmp(a, "--at") && (v = next())) place = std::atoi(v);
         else if (!std::strcmp(a, "--rows-bench") && (v = next())) rows_reps = std::atoi(v);
-        else if (!std::strcmp(a, "--verify-prof")) verify_prof = true;
+        else if (!std::strcmp(a, "--follow") && (v = next())) {
+            if (!read_ids(v, reply)) { std::fprintf(stderr, "cannot read token ids from %s\n", v); return 2; }
+        } else if (!std::strcmp(a, "--verify-prof")) verify_prof = true;
         else if (!std::strcmp(a, "--repeat") && (v = next())) repeat = std::atoi(v);
         else if (!std::strcmp(a, "--profile") && (v = next())) prof = std::atoi(v);
         else if (!std::strcmp(a, "--trace") && (v = next())) {
@@ -332,7 +501,7 @@ int main(int argc, char** argv) {
         } else if (!std::strcmp(a, "--force-out") && (v = next())) force_out = v;
         else return usage();
     }
-    if (ids.empty() && bench_files.empty()) return usage();
+    if (ids.empty() && bench_files.empty() && parts_list.empty()) return usage();
 
     if (taps_out || !opt.verify_graph) opt.prefill_slots = std::max(opt.prefill_slots, 10);   // these steps copy the Mamba states there
     auto m = nh::Model::load(opt);
@@ -342,6 +511,9 @@ int main(int argc, char** argv) {
     }
     nh::Model& model = **m;
     if (!bench_files.empty()) return bench(model, bench_files, n, repeat, spec, fixed_k, ngram_max, ngram_min, ab && model.has_drafter(), model.has_drafter() ? draft_fixed : -1, ids_out);
+    if (!parts_list.empty()) return parts(model, parts_list, repeat);
+    if (place > 0 && place < static_cast<int>(reply.size())) return lean(model, ids, reply, place, repeat, rows_only);
+    if (reply.size() > 1) return follow(model, ids, reply, repeat);
     if (rows_reps > 0) return rows_bench(model, ids, rows_reps, verify_prof, rows_only);
     if (check_snap > 0 && check_snap < static_cast<int>(ids.size())) {
         // prefix, save, rest -> logits A; restore, rest -> logits B: must be equal bit for bit

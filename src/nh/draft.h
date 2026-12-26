@@ -2,8 +2,7 @@
 // earlier occurrence of the text's last few tokens. Rewriting and editing repeat long runs of the prompt, so the
 // model's own next tokens are often right there; Model::verify (model.h) checks them in one step. How many to check is
 // a matter of cost: a verify step of r rows costs more than a plain step, and on new text most drafts fail. Drafter
-// answers both questions for the engine: on the laptop with ngram_draft and DraftPolicy, on the N1X, whose steps take
-// up to 64 rows, with CopyDrafter.
+// answers both questions for the engine.
 #pragma once
 
 #include <algorithm>
@@ -41,92 +40,27 @@ inline Draft ngram_draft(std::span<const int32_t> h, int k, int max_n, int min_n
     return {};
 }
 
-// The same with the occurrence searched in another text (a request's `prediction`): all of src may match.
-inline Draft ngram_draft_from(std::span<const int32_t> h, std::span<const int32_t> src, int k, int max_n, int min_n,
-                              int32_t* d) {
-    const int size = static_cast<int>(h.size()), ns = static_cast<int>(src.size());
-    for (int n = max_n; n >= min_n; --n) {
-        if (size < n) continue;
-        const int32_t* pat = h.data() + size - n;
-        for (int i = ns - n - 1; i >= 0; --i) {   // at least one token after the occurrence
-            if (src[i] != pat[0]) continue;
-            int j = 1;
-            while (j < n && src[i + j] == pat[j]) ++j;
-            if (j < n) continue;
-            Draft r;
-            while (r.n < k && i + n + r.n < ns) { d[r.n] = src[i + n + r.n]; ++r.n; }
-            r.match = n;
-            while (r.match < 32 && i - (r.match - n) - 1 >= 0 && size - r.match - 1 >= 0 &&
-                   src[i - (r.match - n) - 1] == h[size - r.match - 1])
-                ++r.match;
-            return r;
-        }
-    }
-    return {};
-}
-
-// How many drafts to check. Each draft is kept with probability p (estimated per bucket of match length from what
-// earlier verify steps kept, decaying toward a prior); k drafts give 1 + p + ... + p^k tokens for the cost of a verify
-// step of k + 1 rows. Chooses the k with the most tokens per cost; 0: a plain step pays more.
-class DraftPolicy {
-public:
-    // Cost of a verify step of r rows in plain steps (RTX 4070 Laptop, 887 GPU experts, 1.4K context, 2026-12-22:
-    // 11.7 / 18.4 / 29.3 / 48.2 ms for 1 / 2 / 4 / 8 rows; 3, 5, 6, 7 interpolated).
-    static constexpr float kCost[9] = {0.0f, 1.0f, 1.57f, 2.04f, 2.50f, 2.91f, 3.32f, 3.72f, 4.12f};
-
-    int choose(const Draft& d, int max_k) {
-        const int b = bucket(d.match);
-        for (auto& x : s_) { x.kept *= kDecay; x.miss *= kDecay; }   // every chance counts as time
-        const float p = prob(b);
-        int best = 0;
-        float best_rate = 1.0f;   // a plain step: one token per step
-        float tokens = 1.0f, pk = 1.0f;
-        for (int k = 1; k <= std::min(max_k, d.n); ++k) {
-            pk *= p;
-            tokens += pk;
-            const float rate = tokens / kCost[k + 1];
-            if (rate > best_rate) best_rate = rate, best = k;
-        }
-        last_ = b;
-        rate_ = best_rate;
-        return best;
-    }
-    // The tokens per plain step's time the last choose() expected (1: a plain step).
-    float rate() const { return rate_; }
-    // After a verify step of `drafted` drafts that kept `kept`.
-    void update(int drafted, int kept) {
-        s_[last_].kept += static_cast<float>(kept);
-        s_[last_].miss += kept < drafted ? 1.0f : 0.0f;
-    }
-
-private:
-    static constexpr float kDecay = 0.98f;   // per chance: about 50 chances of memory
-    static constexpr float kPrior = 2.0f;    // weight of the prior, in observations
-    static int bucket(int match) { return match >= 12 ? 3 : match >= 6 ? 2 : match >= 4 ? 1 : 0; }
-    float prob(int b) const {
-        static constexpr float prior[4] = {0.35f, 0.5f, 0.65f, 0.8f};
-        // a draft row is kept until the first miss: kept / (kept + misses) estimates p (geometric)
-        return (s_[b].kept + kPrior * prior[b]) / (s_[b].kept + s_[b].miss + kPrior);
-    }
-    struct Seen { float kept = 0, miss = 0; };
-    Seen s_[4];
-    int last_ = 0;
-    float rate_ = 1.0f;
-};
-
-// A verify step's cost by rows, in plain steps, on the N1X (nh-run --rows-bench 12, 1.4K context, 2026-12-25; the plain
-// step 7.45 ms in it; up to 8 rows the chain of rows.cu). 0: a size the drafter does not use.
+// A verify step's cost by rows, in plain steps (nh-run --rows-bench). 0: a size the drafter does not use.
+// The N1X: 1.4K context, 2026-12-25, the plain step 7.45 ms in it; up to 8 rows the chain of rows.cu. 96 and 128 rows:
+// 2026-12-26, the plain step 7.41.
+// The laptop: 1.4K context, 64K allotted, 2026-12-26, the plain step 10.1 ms (medians of 9 and 15 steps, all kept and half
+// kept alike); above 8 rows the prompt path (Model::verify), whose cost hardly grows with the rows.
 struct StepCost {
-    float c[kVerifyRows + 1] = {};
+    float c[kCopyRows + 1] = {};
     constexpr StepCost() {
+#ifdef NIBBLER_N1X
         constexpr float few[9] = {0.0f, 1.0f, 1.28f, 1.55f, 1.80f, 2.01f, 2.26f, 2.49f, 2.79f};
+        c[16] = 4.08f, c[24] = 5.2f, c[32] = 5.95f, c[64] = 8.5f, c[96] = 10.0f, c[128] = 11.4f;
+#else
+        constexpr float few[9] = {0.0f, 1.0f, 1.62f, 1.92f, 2.05f, 2.5f, 2.9f, 3.25f, 3.3f};
+        c[16] = 7.5f, c[24] = 9.3f, c[32] = 10.7f, c[48] = 14.2f, c[64] = 15.6f, c[96] = 17.4f, c[128] = 19.8f, c[192] = 24.2f, c[256] = 27.2f;
+#endif
         for (int r = 0; r <= 8; ++r) c[r] = few[r];
-        if constexpr (kVerifyRows >= 64) c[16] = 4.08f, c[24] = 5.2f, c[32] = 5.95f, c[64] = 8.5f;
     }
 };
 inline constexpr StepCost kStepCost;
 
-// Drafts as copies of earlier text, up to kVerifyRows - 1 of them. Of all places where the text's last two or more
+// Drafts as copies of earlier text, up to kCopyRows - 1 of them. Of all places where the text's last two or more
 // tokens occurred before, it takes the one with the longest common context; a place just behind the last copy counts
 // 8 tokens more, because a rewrite goes on in its source after a change. The chance that a copy goes on for one more
 // token depends on how long it has lasted (tokens in common before it): 0.35 at two tokens, 0.98 from 128. Those
@@ -140,7 +74,7 @@ public:
     // How many drafts to check next, written to d (at most room); 0: a plain step pays more. h: the text so far;
     // expected: what the client expects to be written (may be empty), another source.
     int draft(std::span<const int32_t> h, std::span<const int32_t> expected, int room, int32_t* d) {
-        float right[kVerifyRows];
+        float right[kCopyRows];
         const std::span<const int32_t> from = find(h, expected, room, right);
         rate_ = 1.0f;
         int k = 0;
@@ -193,7 +127,7 @@ private:
         place_ = best;
         if (best.score == 0) return {};
         const std::span<const int32_t> src = best.text == 0 ? h : expected;
-        const int n = std::max(0, std::min({room, kVerifyRows - 1, static_cast<int>(src.size()) - best.at}));
+        const int n = std::max(0, std::min({room, kCopyRows - 1, static_cast<int>(src.size()) - best.at}));
         float p[kBuckets], alive = 1.0f;
         for (int b = 0; b < kBuckets; ++b) p[b] = (seen_[b].kept + kWeight[b] * kPrior[b]) / (seen_[b].kept + seen_[b].miss + kWeight[b]);
         for (int i = 0; i < n; ++i) right[i] = alive *= p[bucket(best.score + i)];
@@ -223,44 +157,6 @@ private:
 };
 
 // What the engine asks before every step.
-class Drafter {
-public:
-    int draft(std::span<const int32_t> h, std::span<const int32_t> expected, int room, int32_t* d) {
-        if constexpr (kRowSteps) {
-            return copies_.draft(h, expected, room, d);
-        } else {
-            room = std::min(room, kVerifyRows - 1);
-            if (room <= 0) return 0;
-            Draft dr = ngram_draft(h, room, 3, 2, d);
-            from_expected_ = false;
-            if (dr.n == 0 && !expected.empty()) {
-                dr = ngram_draft_from(h, expected, room, 3, 2, d);
-                from_expected_ = dr.n > 0;
-            }
-            return dr.n > 0 ? policy_.choose(dr, std::min(room, dr.n)) : 0;
-        }
-    }
-    int propose(std::span<const int32_t> h, std::span<const int32_t> expected, int room, int32_t* d, float* right) {
-        return copies_.propose(h, expected, room, d, right);
-    }
-    void update(int drafted, int kept) {
-        if constexpr (kRowSteps) copies_.update(drafted, kept);
-        else policy_.update(drafted, kept);
-    }
-    bool from_expected() const {
-        if constexpr (kRowSteps) return copies_.from_expected();
-        else return from_expected_;
-    }
-    // The tokens per plain step's time the last draft() expected (1: a plain step).
-    float rate() const {
-        if constexpr (kRowSteps) return copies_.rate();
-        else return policy_.rate();
-    }
-
-private:
-    CopyDrafter copies_;
-    DraftPolicy policy_;
-    bool from_expected_ = false;
-};
+using Drafter = CopyDrafter;
 
 }  // namespace fp4::nh

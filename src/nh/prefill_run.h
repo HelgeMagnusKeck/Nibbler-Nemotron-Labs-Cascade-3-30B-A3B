@@ -136,6 +136,17 @@ public:
     // hidden(). Does not synchronise.
     Result<void> run_small(int p0, int n);
     const float* hidden() const;   // [n][2688] fp32, device
+    // A verify step of more rows (kMaxRows < n <= wide_rows()) as a prompt's chunk: cold experts streamed or shared with
+    // the cores, but every product in the exact form, summed in f32. The Mamba states before it and what the scans read
+    // are kept in memory such a chunk leaves unused, for rollback_wide(). The model takes the lent tier back first.
+    // Does not synchronise.
+    Result<void> run_wide(int p0, int n);
+    void rollback_wide(int rows);   // rollback() after run_wide()
+    void exact_parts(int parts);    // the FP8 form's parts to compute exactly (measurements): prefill_run.cpp `exact`
+    int wide_rows() const;          // 0: the sizes leave no room for it
+    // After run_wide(): the logits of its rows [r0, r0 + r), r <= head_rows(), in memory that the next call reuses.
+    const float* head(const float* norm, const R8& lm_head, int r0, int r);
+    int head_rows() const;
     // After a verify step of which only the first `rows` rows are kept: the Mamba states as they were before it,
     // advanced by those rows from their kept in_proj outputs. Attention needs nothing: later rows overwrite the
     // cache entries past the kept ones before anything reads them. Does not synchronise.

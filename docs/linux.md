@@ -30,8 +30,10 @@ What was checked there, on 2026-12-25:
 - **On the RTX 4070 the texts are equal when the same number of experts is on the GPU.** The server fills what is free,
   about one expert per 5.6 MB, and the cores compute an expert with 8-bit activations, not in the GPU's form. So two
   starts can write different texts, under Windows too.
-- **The test programs** pass on both, but for three checks on the RTX 4070 that fail the same way under Windows with the
-  same number of experts on the GPU ([Tests](#tests)).
+- **The test programs** pass on both, but for three checks of 0.4.13 on the RTX 4070 that failed the same way under Windows with
+  the same number of experts on the GPU ([Tests](#tests)).
+- **0.4.14** (2026-12-26): all test programs pass on both, those three checks too. On the N1X 14 requests of 14
+  gave the Windows version's text.
 
 What only a real machine can show: the speed, the DGX Spark's one memory for GPU and programs (WSL has two), NVIDIA's Linux
 driver, and how Linux spreads the server's threads over P-cores and E-cores.
@@ -150,20 +152,16 @@ export NIBBLER_MODEL_DIR=~/models/cascade3-nvfp4 NIBBLER_DRAFTER_DIR=~/models/ca
 for t in json net text chat gbnf schema toolgrammar grammar_cross media server nh_rules; do build/main/bin/${t}_tests; done
 for t in nh_gemm fattn attn_dec nh_ssd nh_sample nh_spec nh_dflash nh_dflash_spec; do
     bash tools/gpu.sh -t 170 build/main/bin/${t}_tests; done
-build/main/bin/nh_cores_tests                                                # x86_64: ends with "result hash 697baf5173b48753"
+build/main/bin/nh_cores_tests                                                # x86_64: ends with "result hash 6e8f2aba1d68f840"
 for t in nh_step nh_rows nh_slots; do bash tools/gpu.sh -t 170 build/main/bin/${t}_tests; done      # aarch64
 ```
 
 - `media_tests` compares video frames with FFmpeg 8.1's; Ubuntu's FFmpeg 6.1 rounds them differently and fails there. Without
   FFmpeg it skips them. The server itself reads text only.
-- **On the RTX 4070** a step that checks drafts adds up a token's experts in another order than a plain step. The products
-  are the same, the rounding is not, and it carries on in the model's state: a greedy text written with drafts can part
-  from plain decoding, and which experts are on the GPU decides where. `nh_spec_tests` fails two checks with 905 experts
-  on the GPU (token 35, two logits 0.03 apart) and `nh_dflash_spec_tests` one with 850 (token 73, two logits 0.71 apart).
-  Three experts more on the GPU move that second pair as far without any drafts, and with the plain step's order in the
-  drafts' steps, tried on 2026-12-25, all checks pass. The Windows builds fail the same checks with the same counts when they
-  are given the same number of experts (`NIBBLER_PREFILL_SLOTS=<n>`, 32 by default, takes one expert less per step), and
-  pass with others.
+- **On the RTX 4070** `nh_spec_tests` failed two checks with 905 experts on the GPU and `nh_dflash_spec_tests` one with 850, until
+  0.4.13: a step that checked drafts added a token's experts in another order than a plain step, and the rounding of that sum
+  decided near ties. Since 2026-12-26 it adds them in the plain step's order, and both pass with these counts too
+  (`NIBBLER_PREFILL_SLOTS=<n>`, 32 by default, takes one expert less per step).
 
 ## The release package
 

@@ -152,18 +152,13 @@ void test_options() {
         expect(!Parsed({name}).ok, "%s without its value", name);
     }
     // options that act only with experts in RAM: listed there, elsewhere a note
-    // and the wide steps, which only the N1X has; a number above what the engine checks is taken (the engine clamps it),
+    // and the wide steps; a number above what the engine checks is taken (the engine clamps it),
     // so a start script written for the Qwen server (--copy-wide 128) starts this one too
     {
         const Parsed p({"--copy-wide", "128"}), off({"--copy-wide", "0"});
         const Options d;
-#ifdef NIBBLER_N1X
         expect(d.engine.copy_wide == -1 && p.ok && p.o.notes.empty() && p.o.engine.copy_wide == 128 && off.ok && off.o.engine.copy_wide == 0 &&
                    help.find("--copy-wide") != std::string::npos, "--copy-wide: acts: %s", p.err.c_str());
-#else
-        expect(p.ok && p.o.notes.size() == 1 && shown(p.o) == plain && off.ok && help.find("--copy-wide") == std::string::npos,
-               "--copy-wide: ignored with a note");
-#endif
         expect(d.engine.copy_wide == -1, "--copy-wide: the engine's own most by default");
         const Parsed four({"--prompt-4bit"}), back({"--prompt-4bit", "--no-prompt-4bit"});
 #ifdef NIBBLER_N1X

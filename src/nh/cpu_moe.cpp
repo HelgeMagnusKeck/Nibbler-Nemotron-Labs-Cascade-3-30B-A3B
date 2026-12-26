@@ -458,7 +458,7 @@ struct CpuMoe::Impl {
     const MoeJob* j = nullptr;
     MoeDone* d = nullptr;
     int layer = 0;
-    struct Unique { int expert; int nrows; int row[kMaxRows]; float w[kMaxRows]; };
+    struct Unique { int expert; int nrows; int row[kMaxRows]; int k[kMaxRows]; };   // k: the place in the row's list
     Unique u[kMaxUnique];
     int nu = 0;
     // relu^2 of the up products per (unique expert, its row) and their u8 form
@@ -547,8 +547,9 @@ struct CpuMoe::Impl {
 
     void down_item(int i) {
         const int g0 = i * kDownChunk, g1 = g0 + kDownChunk;
-        alignas(32) float part[kMaxRows][kDownChunk * 8];
-        alignas(32) float sum[kMaxRows][kDownChunk * 8] = {};
+        // every row's products first, then their sum in the order the row chose its experts: a verify step's rows
+        // then round as the plain step's one row does
+        alignas(32) float part[kMaxRows][kTopK][kDownChunk * 8];
         for (int ui = 0; ui < nu; ++ui) {
             const Unique& x = u[ui];
             const uint8_t* a[kMaxRows];
@@ -557,16 +558,18 @@ struct CpuMoe::Impl {
             for (int r = 0; r < x.nrows; ++r) {
                 a[r] = ha[ui][r];
                 s[r] = hs[ui][r];
-                o[r] = part[r] - g0 * 8;   // the kernel writes out[8 * g]; part holds rows g0*8..g1*8
+                o[r] = part[x.row[r]][x.k[r]] - g0 * 8;   // the kernel writes out[8 * g]; part holds rows g0*8..g1*8
             }
             gemv_any<false>(ex->e[layer][x.expert].down, x.nrows, nullptr, nullptr, a, s, g0, g1, o);
-            for (int r = 0; r < x.nrows; ++r) {
-                const float w = x.w[r];
-                float* dst = sum[x.row[r]];
-                for (int t = 0; t < kDownChunk * 8; ++t) dst[t] += w * part[r][t];
-            }
         }
-        for (int r = 0; r < static_cast<int>(j->rows); ++r) std::memcpy(d->y[r] + g0 * 8, sum[r], sizeof(sum[r]));
+        for (int r = 0; r < static_cast<int>(j->rows); ++r) {
+            alignas(32) float sum[kDownChunk * 8] = {};
+            for (int k = 0; k < j->n[r]; ++k) {
+                const float w = j->w[r][k];
+                for (int t = 0; t < kDownChunk * 8; ++t) sum[t] += w * part[r][k][t];
+            }
+            std::memcpy(d->y[r] + g0 * 8, sum, sizeof(sum));
+        }
     }
 
     static constexpr int kRowTile = 16;   // rows per kernel call: the item's weights stay in L1/L2 across tiles
@@ -690,7 +693,7 @@ struct CpuMoe::Impl {
                 if (ui == nu) { u[nu].expert = e; u[nu].nrows = 0; ++nu; }
                 Unique& x = u[ui];
                 x.row[x.nrows] = r;
-                x.w[x.nrows] = job_.w[r][k];
+                x.k[x.nrows] = k;
                 ++x.nrows;
             }
         if (nu == 0) {

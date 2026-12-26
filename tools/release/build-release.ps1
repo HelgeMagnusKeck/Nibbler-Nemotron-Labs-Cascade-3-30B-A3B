@@ -18,9 +18,10 @@ try {
     if (Test-Path -LiteralPath (Join-Path $bd 'CMakeCache.txt')) { Remove-Item -LiteralPath $bd -Recurse -Force }
     & cmd.exe /c "`"$Repo\build.cmd`" $Name $Components nibbler"
     if ($LASTEXITCODE -ne 0) { Write-Host "The release build failed (exit $LASTEXITCODE)." -ForegroundColor Red; exit 1 }
-    # The Cascade-3 engine made it in (src/nh/engine): its progress text says so. Without it only --fake would run.
+    # The Cascade-3 engine made it in (src/nh/engine): one of its error texts says so, a long one (a
+    # compiler may store a short one in pieces). Without it only --fake would run.
     $exeBytes = [IO.File]::ReadAllBytes((Join-Path $bd 'bin\nibbler.exe'))
-    if ([Text.Encoding]::ASCII.GetString($exeBytes).IndexOf('loading Cascade-3', [StringComparison]::Ordinal) -lt 0) {
+    if ([Text.Encoding]::ASCII.GetString($exeBytes).IndexOf('is not the drafter this server knows', [StringComparison]::Ordinal) -lt 0) {
         Write-Host 'The release build has no Cascade-3 engine (src/nh/engine): is it in the build?' -ForegroundColor Red
         exit 1
     }

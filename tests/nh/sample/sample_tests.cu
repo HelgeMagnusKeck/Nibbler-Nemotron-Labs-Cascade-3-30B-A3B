@@ -753,9 +753,9 @@ int main() {
 
 #ifdef NIBBLER_N1X
     // ---------------------------------------------------------------------------------------- rows at once
-    std::printf("7. sample_rows over 1 .. 64 rows = as many sample_next calls, every output, bit for bit\n");
+    std::printf("7. sample_rows over 1 .. 64 rows, over 100 and 128 in two calls, = as many sample_next calls, every output, bit for bit\n");
     {
-        constexpr int kR = 64, kStart = 300;
+        constexpr int kR = 2 * kSampleRows, kStart = 300;
         float* rl = nullptr;
         SampleOut *o = nullptr, *o_d = nullptr;
         CK(cudaMalloc(&rl, static_cast<size_t>(kR) * kV * 4));
@@ -775,7 +775,7 @@ int main() {
         std::vector<int> ids(kStart + kR + 8), got[2];
         for (int t = 0; t < static_cast<int>(ids.size()); ++t) ids[t] = t % 3 ? rng.below(kV) : ids[t / 2];
         int calls = 0, wrong = 0;
-        for (const int rows : {1, 2, 5, 8, 33, 64})
+        for (const int rows : {1, 2, 5, 8, 33, 64, 100, 128})
             for (int mode = 0; mode < 4; ++mode) {
                 SampleParams P = base_params(), after[2];
                 P.temperature = mode & 1 ? 0.8f : 0.0f;
@@ -794,7 +794,9 @@ int main() {
                     put_int(d.pos, kStart);
                     put_int(d.pend, kStart + rows);   // the rows' own ids are given, as drafts are
                     std::memset(o, 0, kR * sizeof(SampleOut));
-                    if (way) sample_rows(rl, kV, rows, d.prm, d.ids, d.pos, d.pend, o_d, d.s);
+                    if (way)
+                        for (int t = 0; t < rows; t += kSampleRows)
+                            sample_rows(rl + static_cast<size_t>(t) * kV, kV, std::min(kSampleRows, rows - t), d.prm, d.ids, d.pos, d.pend, o_d + t, d.s);
                     else
                         for (int t = 0; t < rows; ++t)
                             sample_next(rl + static_cast<size_t>(t) * kV, kV, d.prm, d.ids, d.pos, d.pend, o_d + t, d.s);

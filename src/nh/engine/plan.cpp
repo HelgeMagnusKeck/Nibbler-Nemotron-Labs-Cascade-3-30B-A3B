@@ -27,8 +27,9 @@ namespace {
 // read, verify steps and all snapshots taken; README.md "The plan"): 186.6 to 189.9 MiB on the GPU, 73.9 of shared memory.
 // 36 MB of that are the sampler's for the rows of a verify step (sample_rows.cu). Before it, and before rows.cu: 160.2 to
 // 160.8 with the graphs of the steps of up to 64 rows, 150.0 to 154.5 with those of up to 8 alone; 67.9 to 72.2 shared.
+// The graphs for 96 and 128 rows (2026-12-26): 5 more.
 // For the RTX 4070 both are guesses: the N1X's figures for steps of up to 8 rows, not measured there.
-constexpr uint64_t kContextBytes = (kHasCorePool ? 151ull : 188ull) << 20;
+constexpr uint64_t kContextBytes = (kHasCorePool ? 151ull : 193ull) << 20;
 constexpr uint64_t kContextPinned = (kHasCorePool ? 70ull : 74ull) << 20;
 // The graphs of the steps of several requests (batch.h, one for each row count), with --slots above 1: 13.0 MiB with 4
 // slots, 14.2 with 8 and the draft model's below.
@@ -55,9 +56,11 @@ Setup resolve(const Settings& st) {
     o.adapt_spares = env("NIBBLER_NO_ADAPT") ? 0 : std::max(0, st.adapt_spares);
     o.lend = st.lend && !env("NIBBLER_NO_LEND");
     o.kv8 = st.kv8 != 0 && !env("NIBBLER_NO_KV8");
-    o.prompt_f8 = !env("NIBBLER_NO_PROMPT_F8");       // the f16 form of the prompt products
+    o.prompt_f8 = (kPromptF8 || env("NIBBLER_PROMPT_F8")) && !env("NIBBLER_NO_PROMPT_F8");   // else their exact form
     o.prompt_pv16 = !env("NIBBLER_NO_PROMPT_PV16");   // FP32 P V sums in attention
     o.prompt_k8 = !env("NIBBLER_NO_PROMPT_K8");       // attention on decoded K
+    o.prompt_f16_sums = !env("NIBBLER_NO_PROMPT_F16_SUMS");   // the matrix products' sums in f32
+    if (const char* v = std::getenv("NIBBLER_PROMPT_MIN")) o.prefill_min = std::max(1, std::atoi(v));   // shorter prompts: the writing steps' arithmetic
     if (const char* v = std::getenv("NIBBLER_STREAM_FRAC")) o.prefill_stream_frac = static_cast<float>(std::atof(v));
     if (env("NIBBLER_NO_CPU_PROMPT")) {   // every cold expert streamed, as before 2026-12-22
         o.prefill_cpu_rows = 0;
@@ -75,6 +78,8 @@ Setup resolve(const Settings& st) {
     }
     // 0 and small numbers keep the steps of up to kMaxRows, which cost nothing extra.
     if (st.copy_wide >= 0) s.copy_rows = std::clamp(st.copy_wide, kMaxRows, Model::max_draft_rows());
+    // The laptop's wide steps only after an exact read: after an FP8 one they got copied words wrong (LEVERS.md).
+    if (!kPromptF8 && o.prompt_f8) s.copy_rows = std::min(s.copy_rows, kMaxRows);
     s.warm_hold_s = std::max(0.0, st.warm_hold_s);
     return s;
 }

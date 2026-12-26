@@ -846,8 +846,8 @@ __global__ void moe_combine_kernel(float* __restrict__ x, const float* __restric
     x[i] += v;
 }
 
-// Unique GPU experts over the rows of a verify step (first-chosen order) and each one's weight per row (0: that row
-// did not choose it). One block of 64 threads.
+// Unique GPU experts over the rows of a verify step (first-chosen order) and, for each row's kTopK choices in their
+// order, the weight and the place of that expert in the list (weight 0: the cores' expert). One block of 64 threads.
 __global__ void moe_hot_rows_kernel(const int* __restrict__ ids, const float* __restrict__ wts, int rows,
                                     const int16_t* __restrict__ gpu_slot, int* __restrict__ list, int* __restrict__ count,
                                     float* __restrict__ w) {
@@ -866,31 +866,27 @@ __global__ void moe_hot_rows_kernel(const int* __restrict__ ids, const float* __
         *count = n;
     }
     __syncthreads();
-    for (int u = threadIdx.x; u < nu; u += blockDim.x) {
-        const int e = ex[u];
-        list[u] = gpu_slot[e];
-        for (int r = 0; r < kMaxRows; ++r) {
-            float v = 0.0f;
-            if (r < rows)
-                for (int k = 0; k < kTopK; ++k)
-                    if (ids[r * kTopK + k] == e) v = wts[r * kTopK + k];
-            w[u * kMaxRows + r] = v;
-        }
+    for (int u = threadIdx.x; u < nu; u += blockDim.x) list[u] = gpu_slot[ex[u]];
+    for (int i = threadIdx.x; i < rows * kTopK; i += blockDim.x) {
+        int u = 0;
+        while (u < nu && ex[u] != ids[i]) ++u;
+        w[2 * i] = u < nu ? wts[i] : 0.0f;
+        w[2 * i + 1] = static_cast<float>(u < nu ? u : 0);
     }
 }
 
-// x[r] += shared[r] + cores' y[r] + sum over the unique experts u of w[u][r] * yexp[u][r] (yexp [u][rows][2688]).
+// x[r] += shared[r] + cores' y[r] + sum over row r's GPU experts of weight * yexp[u][r] (yexp [u][rows][2688]), added in
+// the order the row chose them, as moe_combine_kernel does: another order rounds differently and a reply could part from
+// plain decode's.
 __global__ void moe_combine_rows_kernel(float* __restrict__ x, const float* __restrict__ shared,
                                         const float* __restrict__ yexp, const float* __restrict__ w,
-                                        const int* __restrict__ count, const MoeDone* done, int rows) {
+                                        const MoeDone* done, int rows) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
     if (i >= kHidden) return;
     float v = shared[static_cast<size_t>(r) * kHidden + i] + (kHasCorePool || done ? __ldcv(&done->y[r][i]) : 0.0f);
-    const int n = *count;
-    for (int u = 0; u < n; ++u) {
-        const float wu = w[u * kMaxRows + r];
-        if (wu != 0.0f) v += wu * yexp[(static_cast<size_t>(u) * rows + r) * kHidden + i];
-    }
+    const float* c = w + 2 * kTopK * r;
+    for (int k = 0; k < kTopK; ++k)
+        if (c[2 * k] != 0.0f) v += c[2 * k] * yexp[(static_cast<size_t>(c[2 * k + 1]) * rows + r) * kHidden + i];
     x[static_cast<size_t>(r) * kHidden + i] += v;
 }
 
@@ -1087,9 +1083,9 @@ void moe_hot_rows(const int* ids, const float* wts, int rows, const int16_t* gpu
     moe_hot_rows_kernel<<<1, 64, 0, s>>>(ids, wts, rows, gpu_slot, list, count, w);
 }
 
-void moe_combine_rows(float* x, const float* shared, const float* yexp, const float* w, const int* count,
-                      const MoeDone* done, int rows, cudaStream_t s) {
-    moe_combine_rows_kernel<<<dim3((kHidden + 255) / 256, rows), 256, 0, s>>>(x, shared, yexp, w, count, done, rows);
+void moe_combine_rows(float* x, const float* shared, const float* yexp, const float* w, const MoeDone* done, int rows,
+                      cudaStream_t s) {
+    moe_combine_rows_kernel<<<dim3((kHidden + 255) / 256, rows), 256, 0, s>>>(x, shared, yexp, w, done, rows);
 }
 
 }  // namespace fp4::nh

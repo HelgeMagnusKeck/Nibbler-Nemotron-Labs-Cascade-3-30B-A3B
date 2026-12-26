@@ -49,7 +49,6 @@ constexpr const char* kExpertsInRam = kLaptop ? nullptr : "acts only where a par
 constexpr const char* kPrompt4 = kLaptop ? "acts only on the N1X, whose tensor cores multiply 4-bit numbers" : nullptr;
 constexpr const char* kSeveralSlots =
     kLaptop ? "acts only on the N1X: this engine runs one request at a time here, further ones wait" : nullptr;
-constexpr const char* kWideSteps = kLaptop ? "acts only on the N1X: a step checks up to 8 tokens here" : nullptr;
 
 const Option kTable[] = {
     {nullptr, nullptr, nullptr, "The server", nullptr},
@@ -120,8 +119,9 @@ const Option kTable[] = {
     {"--copy", nullptr, "--no-copy", "speculation from the text itself: the reply's next tokens copied from where the same words\n"
                                      "came before, checked several at once; the same tokens (default on)",
      [](Options& o, const char* v) { o.engine.copy = on(v); return true; }},
-    {"--copy-wide", "N", nullptr, "the most tokens one step checks when the answer repeats earlier text: up to 64; 0: up to 8",
-     [](Options& o, const char* v) { return number<int32_t>(v, 0, 1 << 24, o.engine.copy_wide); }, "a number of tokens", kWideSteps},
+    {"--copy-wide", "N", nullptr, "the most tokens one step checks when the answer repeats earlier text; 0: up to 8.\n"
+                                     "Default: the most the machine takes, N1X 128, RTX 4070 laptop 256",
+     [](Options& o, const char* v) { return number<int32_t>(v, 0, 1 << 24, o.engine.copy_wide); }, "a number of tokens"},
     {"--drafter-dir", "DIR", nullptr, "the DFlash 2 draft model's folder (latencylabs Nemotron-Labs-Cascade-3-30B-A3B-DFlash2): a\n"
                                      "small second model drafts new text, the same tokens: new code and thinking write faster.\n"
                                      "Takes 0.3 GB of GPU memory and 0.13 GB of pinned system RAM (off without it)",

@@ -5,8 +5,10 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 
+#include "src/nh/machine.h"
 #include "src/nh/nh.h"
 
 namespace fp4::nh::df {
@@ -18,7 +20,9 @@ inline constexpr int kDGroups = kHidden / 16, kDDyn = 4 * kDGroups;             
 inline constexpr int kDKv = 2 * kKVDim;                                          // 512: k | v
 inline constexpr int kDWindow = 4096;    // context positions a block sees (the last layer was trained without a limit)
 inline constexpr int kDRing = 8192;      // K/V cells per layer: the window, and room to go back after a long reply
-inline constexpr int kDTapCells = 128;   // tap rows kept until they are committed
+// Tap rows kept until they are committed, a power of two: after a step at most half of them wait (DFlash::keep_up), and the
+// next step adds its own, up to kVerifyRows.
+inline constexpr int kDTapCells = 2 * std::max(64, kVerifyRows);
 inline constexpr uint64_t kDTapHalves = static_cast<uint64_t>(kDTapCells) * kDTaps * kHidden;
 inline constexpr int kDCommit = 8;       // rows a draft pass commits first
 inline constexpr int kDRank = 256, kDTop = 16;

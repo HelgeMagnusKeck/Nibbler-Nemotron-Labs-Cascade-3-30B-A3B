@@ -37,7 +37,7 @@ struct ModelOptions {
     int prefill_cpu_rows = 4096;           // prompt path: chunks up to this many rows share cold experts with the cores
     float prefill_stream_frac = -1;        // prompt path: such chunks' streamed share of cold experts (<0: by size)
     bool prompt_f16_sums = true;           // prompt path: matrix products summed per 64 inputs in f16 (prefill_run.h)
-    bool prompt_f8 = true;                 // prompt path: the products in the FP8 form (prefill_run.h Sizes::f8)
+    bool prompt_f8 = kPromptF8;            // prompt path: the products in the FP8 form (prefill_run.h Sizes::f8)
     bool prompt_moe4 = false;              // prompt path, N1X: the MoE products' X as plain NVFP4 (Sizes::moe4)
     bool prompt_attn4 = false;             // prompt path, N1X with kv8: attention in 8 bits (Sizes::attn4)
     bool prompt_pv16 = true;               // prompt path: attention sums P V in FP16 (prefill_run.h Sizes::pv16)
@@ -172,7 +172,9 @@ public:
     // (the Mamba states rolled back and advanced by the kept rows). Needs the prompt path (prefill_rows > 0).
     Result<void> verify(std::span<const int32_t> drafts, std::vector<int32_t>& out);
     // The most rows of a verify step on this machine: the last token and its drafts.
-    static constexpr int max_draft_rows() { return kVerifyRows; }
+    static constexpr int max_draft_rows() { return kCopyRows; }
+    void prompt_exact_parts(int parts);   // PrefillRunner::exact_parts, for measurements
+    int most_rows() const;   // the same with the prompt path's sizes this model was loaded with
     // With ModelOptions::draft_model: the drafter's 7 tokens after the one returned last, each with its confidence.
     // Valid until the next call.
     bool has_drafter() const;

@@ -76,10 +76,11 @@ struct SampleOut {
 void sample_next(const float* logits, int vocab, SampleParams* params, int* ids, int* pos, const int* prompt_end,
                  SampleOut* out, cudaStream_t s);
 
-// The same as `rows` calls (1 .. 64) for the rows of logits [rows][vocab], in one: out [rows], row t takes position
-// *pos + t and draw step + t. The ids between must be there already (drafts before *prompt_end): no row sees another's
+// The same as `rows` calls (1 .. kSampleRows) for the rows of logits [rows][vocab], in one: out [rows], row t takes
+// position *pos + t and draw step + t. The ids between must be there already (drafts before *prompt_end): no row sees another's
 // choice. own: row t has params[t] and pos[t] for itself, and neither they nor step move. N1X only (its own scratch of
 // 36 MB).
+inline constexpr int kSampleRows = 64;
 void sample_rows(const float* logits, int vocab, int rows, SampleParams* params, int* ids, int* pos, const int* prompt_end,
                  SampleOut* out, cudaStream_t s, bool own = false);
 
