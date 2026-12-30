@@ -7,7 +7,8 @@
 > - **Get it:** [download the Nibbler server](https://github.com/HelgeMagnusKeck/Nibbler/releases/latest), or let the
 >   [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App/releases/latest) install it for you.
 > - **Your settings are taken over** at the first installation, and your model files are used where they are. So keep the
->   old folder if your models are in it.
+>   old folder if your models are in it. Saved conversations are not taken over.
+> - **Stop this server** before you start the new one: both use the same port.
 > - **The same computers:** RTX Spark, DGX Spark and laptops with an RTX 4070, on Windows and Linux.
 > - **Questions and problems:** the [new server's issues](https://github.com/HelgeMagnusKeck/Nibbler/issues), or
 >   [those of the Nemotron Cascade-3 kernel](https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B/issues).
