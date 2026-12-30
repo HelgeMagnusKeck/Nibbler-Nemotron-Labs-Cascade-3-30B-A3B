@@ -1,5 +1,17 @@
 <h1><img src="docs/readme/title.svg" width="896" height="56" alt="Nibbler-Cascade (Preview), NVFP4 MoE inference engine for two laptops · RTX Spark N1X and RTX 4070 (8 GB) · nvidia/Nemotron-Labs-Cascade-3-30B-A3B"></h1>
 
+> [!IMPORTANT]
+> **This server has moved: please switch to the new [Nibbler server](https://github.com/HelgeMagnusKeck/Nibbler).** Nemotron Cascade-3 now runs there, together with the
+> other models, and all further work happens there. This repository gets no more updates and will be taken down later.
+>
+> - **Get it:** [download the Nibbler server](https://github.com/HelgeMagnusKeck/Nibbler/releases/latest), or let the
+>   [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App/releases/latest) install it for you.
+> - **Your settings are taken over** at the first installation, and your model files are used where they are. So keep the
+>   old folder if your models are in it.
+> - **The same computers:** RTX Spark, DGX Spark and laptops with an RTX 4070, on Windows and Linux.
+> - **Questions and problems:** the [new server's issues](https://github.com/HelgeMagnusKeck/Nibbler/issues), or
+>   [those of the Nemotron Cascade-3 kernel](https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Nemotron-Labs-Cascade-3-30B-A3B/issues).
+
 **Preview:** an early version. Expect rough edges, and changes from one version to the next.
 
 **A 30B mixture-of-experts model on your laptop: 130 to 850 tokens a second on an RTX Spark N1X, 100 to 520 on an
